@@ -174,9 +174,7 @@ fn providers_have_names_and_gpu_candidates() {
 #[test]
 fn a_chosen_library_is_saved_and_never_refused() {
     let _g = LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = std::env::temp_dir().join(format!("onnxrt-library-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = lcc_testkit::TempDir::new("onnxrt-library");
     let library = dir.join(library_names()[0]);
     std::fs::write(&library, b"").unwrap();
 
@@ -198,15 +196,13 @@ fn a_chosen_library_is_saved_and_never_refused() {
     assert_eq!(change == LibraryChange::AfterRestart, library_change_pending());
 
     // a folder is saved too, and the library in it is found
-    set_library_override(Some(dir.clone())).unwrap();
-    assert_eq!(library_override().as_deref(), Some(dir.as_path()));
-    assert_eq!(override_library_file(&dir).as_deref(), Some(library.as_path()));
+    set_library_override(Some(dir.path().to_path_buf())).unwrap();
+    assert_eq!(library_override().as_deref(), Some(dir.path()));
+    assert_eq!(override_library_file(dir.path()).as_deref(), Some(library.as_path()));
 
     // automatic discovery again
     set_library_override(None).unwrap();
     assert_eq!(library_override(), None);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The saved path and the library in use are told apart: a restart is needed only when they differ.
@@ -218,9 +214,7 @@ fn a_pending_library_change_is_reported() {
     set_library_override(None).unwrap();
     assert_eq!(library_change_pending(), imp::loaded_from_override() && imp::library_in_use());
 
-    let dir = std::env::temp_dir().join(format!("onnxrt-pending-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = lcc_testkit::TempDir::new("onnxrt-pending");
     let library = dir.join(library_names()[0]);
     std::fs::write(&library, b"").unwrap();
     set_library_override(Some(library.clone())).unwrap();
@@ -236,7 +230,6 @@ fn a_pending_library_change_is_reported() {
         assert!(same_file(&library, &link));
     }
     assert!(!same_file(&library, &dir.join("other")));
-    let _ = std::fs::remove_dir_all(&dir);
     set_library_override(None).unwrap();
 }
 
@@ -247,9 +240,8 @@ fn a_pending_library_change_is_reported() {
 /// be swapped, so a path that is not the library in use waits for the next start (#2330).
 #[test]
 fn a_restart_is_asked_for_exactly_when_the_saved_path_is_not_the_library_in_use() {
-    let dir = std::env::temp_dir().join(format!("onnxrt-pending-table-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    // the directory is removed when the test ends, also when an assertion fails
+    let dir = lcc_testkit::TempDir::new("onnxrt-pending-table");
     let loaded = dir.join(library_names()[0]);
     std::fs::write(&loaded, b"").unwrap();
     let other = dir.join("another-library");
@@ -311,8 +303,6 @@ fn a_restart_is_asked_for_exactly_when_the_saved_path_is_not_the_library_in_use(
     assert!(change_pending(None, Some(&loaded), true), "the choice was cleared: the next start looks elsewhere");
     // the library in use came with the app, so clearing the choice changes nothing
     assert!(!change_pending(None, Some(&loaded), false), "the library in use came with the app");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The status says what is saved, what is loaded, and whether the app has to be started again.
