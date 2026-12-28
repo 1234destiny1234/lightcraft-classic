@@ -7,6 +7,9 @@ pub mod advanced_search;
 pub mod dates;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod db;
+pub mod embedded_queue;
+pub mod embedded_queue_store;
+pub mod embedded_sync;
 pub mod facets;
 mod finite;
 pub mod folders;
