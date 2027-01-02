@@ -337,6 +337,51 @@ fn the_status_tells_saved_and_loaded_apart() {
     set_library_override(None).unwrap();
 }
 
+/// The TensorRT precision fallback, with the loader injected so the three outcomes are checked without a GPU.
+#[cfg(all(feature = "ort", not(any(target_arch = "wasm32", target_os = "android"))))]
+mod tensorrt_precision_fallback {
+    use crate::Error;
+
+    #[test]
+    fn fp16_success_is_not_retried() {
+        let mut tried = Vec::new();
+        let out = crate::imp::with_tensorrt_precision(|fp16| {
+            tried.push(fp16);
+            Ok::<_, Error>("engine")
+        });
+        assert!(matches!(out, Ok("engine")));
+        assert_eq!(tried, [true]);
+    }
+
+    #[test]
+    fn fp16_failure_then_fp32_success_uses_fp32() {
+        let mut tried = Vec::new();
+        let out = crate::imp::with_tensorrt_precision(|fp16| {
+            tried.push(fp16);
+            if fp16 { Err(Error::Load("failed to create engine for fused node".into())) } else { Ok("fp32 engine") }
+        });
+        assert!(matches!(out, Ok("fp32 engine")));
+        assert_eq!(tried, [true, false]);
+    }
+
+    #[test]
+    fn both_precisions_failing_reports_both_errors() {
+        let mut tried = Vec::new();
+        let out: Result<(), Error> = crate::imp::with_tensorrt_precision(|fp16| {
+            tried.push(fp16);
+            Err(Error::Load(if fp16 { "fp16 build failed".into() } else { "fp32 build failed".into() }))
+        });
+        assert_eq!(tried, [true, false]);
+        match out {
+            Err(Error::Load(message)) => {
+                assert!(message.contains("fp16 build failed"), "{message}");
+                assert!(message.contains("fp32 build failed"), "{message}");
+            }
+            other => panic!("expected a load error naming both failures, got {other:?}"),
+        }
+    }
+}
+
 #[cfg(all(feature = "ort", not(any(target_arch = "wasm32", target_os = "android"))))]
 #[test]
 fn tensorrt_engine_cache_key_tracks_model_shape_runtime_device_and_precision() {

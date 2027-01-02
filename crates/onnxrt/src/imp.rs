@@ -265,20 +265,11 @@ pub(crate) fn load(rt: &Runtime, src: Source<'_>, want: Want, shape: &[usize]) -
         Source::File(_) => return Err(Error::Load("fixed input sizes are only taken with a model read into memory".into())),
     };
     let session = |p, threads, fp16| session(rt, env, src, p, threads, &fixed, shape, fp16);
-    // TensorRT builds FP16 engines first. When ONNX Runtime cannot build one (a fused subgraph the FP16 builder
-    // rejects), the same model is retried with FP32 engines, which are cached under their own key.
     let load_provider = |p: Provider| -> Result<LoadedSession, Error> {
         if p != Provider::TensorRt {
             return guarded("loading the model", || session(p, 0, true));
         }
-        match guarded("loading the model", || session(p, 0, true)) {
-            Ok(s) => Ok(s),
-            Err(fp16_error) => {
-                log::warn!("TensorRT could not build an FP16 engine for this model ({fp16_error}); retrying with FP32");
-                guarded("loading the model", || session(p, 0, false))
-                    .map_err(|fp32_error| Error::Load(format!("{fp16_error}; the FP32 retry failed too: {fp32_error}")))
-            }
-        }
+        with_tensorrt_precision(|fp16| guarded("loading the model", || session(p, 0, fp16)))
     };
     match want {
         Want::Gpu => {
@@ -313,6 +304,19 @@ pub(crate) fn load(rt: &Runtime, src: Source<'_>, want: Want, shape: &[usize]) -
         Want::TensorRt if rt.providers.contains(&Provider::TensorRt) => load_provider(Provider::TensorRt),
         Want::TensorRt => Err(Error::Load("TensorRT is not available in this ONNX Runtime".into())),
         Want::Cpu { threads } => guarded("loading the model", || session(Provider::Cpu, threads, true)),
+    }
+}
+
+/// TensorRT builds FP16 engines first. When ONNX Runtime cannot build one (a fused subgraph the FP16 builder rejects),
+/// the same model is attempted again with FP32 engines, which are cached under their own key. `attempt` gets `true`
+/// for FP16 and `false` for FP32; FP32 is tried only after FP16 failed, and the error names both failures.
+pub(super) fn with_tensorrt_precision<T>(mut attempt: impl FnMut(bool) -> Result<T, Error>) -> Result<T, Error> {
+    match attempt(true) {
+        Ok(value) => Ok(value),
+        Err(fp16_error) => {
+            log::warn!("TensorRT could not build an FP16 engine for this model ({fp16_error}); retrying with FP32");
+            attempt(false).map_err(|fp32_error| Error::Load(format!("{fp16_error}; the FP32 retry failed too: {fp32_error}")))
+        }
     }
 }
 
