@@ -93,11 +93,7 @@ impl Session {
         }
         let avail = &self.media.availability;
         let ids: HashSet<PhotoId> = if avail.is_background() {
-            self.catalog
-                .photos()
-                .filter(|p| checked_path(p).is_some_and(|f| avail.is_gone(f)))
-                .map(|p| p.id)
-                .collect()
+            self.catalog.photos().filter(|p| checked_path(p).is_some_and(|f| avail.is_gone(f))).map(|p| p.id).collect()
         } else {
             self.catalog.photos().filter(|p| is_missing(&self.catalog, avail, p.id)).map(|p| p.id).collect()
         };
@@ -700,8 +696,5 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
-    }
-}
-       }
     }
 }
