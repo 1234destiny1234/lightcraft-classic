@@ -9,8 +9,8 @@ use crate::Session;
 
 fn write_png(path: &std::path::Path, seed: u8) {
     let img = lcc_raster::Rgba8::from_fn(12, 10, |x, y| [(x * 13) as u8, (y * 7) as u8, seed, 255]);
-    let b = crate::export::encode_image(&img, &crate::export::ExportOptions { format: crate::export::ExportFormat::Png, ..Default::default() })
-        .unwrap();
+    let b =
+        crate::export::encode_image(&img, &crate::export::ExportOptions { format: crate::export::ExportFormat::Png, ..Default::default() }).unwrap();
     std::fs::write(path, b).unwrap();
 }
 

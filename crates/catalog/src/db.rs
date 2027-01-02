@@ -264,7 +264,6 @@ impl<'a> Stored<'a> {
             missing_files: _,
             suspect: _,
             damaged_imports: _,
-
         } = c;
         Stored { photos, albums, stacks, previews, remote, vignetting_maps, imports, head: Head::of(c) }
     }

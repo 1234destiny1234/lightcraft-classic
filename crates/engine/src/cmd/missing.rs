@@ -86,13 +86,8 @@ impl Session {
         if cfg!(target_arch = "wasm32") {
             return false;
         }
-        let anywhere = self.missing_asked()
-            || self
-                .catalog
-                .albums()
-                .filter(|a| a.is_smart())
-                .filter_map(|a| a.smart.as_deref())
-                .any(filter_asks_missing);
+        let anywhere =
+            self.missing_asked() || self.catalog.albums().filter(|a| a.is_smart()).filter_map(|a| a.smart.as_deref()).any(filter_asks_missing);
         if !anywhere {
             return false;
         }
@@ -705,5 +700,8 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+}
+       }
     }
 }

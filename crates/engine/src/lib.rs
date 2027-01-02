@@ -4066,10 +4066,10 @@ mod tests_mask_recolor;
 #[cfg(test)]
 mod tests_merge;
 #[cfg(test)]
+mod tests_missing_filter;
+#[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_ml;
-#[cfg(test)]
-mod tests_missing_filter;
 #[cfg(test)]
 mod tests_model_keys;
 #[cfg(test)]
