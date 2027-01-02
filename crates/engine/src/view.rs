@@ -520,6 +520,24 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
         };
         add(format!("Cull issue: {shown}"), json!({"cullReason": Null}));
     }
+    // how a photo stands against the metadata inside its image file (issue #2810)
+    if let Some(e) = f.embedded.as_deref() {
+        let shown = match e {
+            "pending" => "not yet saved to file",
+            "catalogNewer" => "catalog newer",
+            "fileNewer" => "file newer",
+            "conflict" => "conflict",
+            "unknown" => "unknown",
+            "mismatch" => "differs from the file",
+            "problem" => "could not be read or written",
+            "inSync" => "in the file",
+            "unsupported" => "not supported",
+            "missing" => "file missing",
+            "unreadable" => "unreadable",
+            other => other,
+        };
+        add(format!("Metadata in image file: {shown}"), json!({"embedded": Null}));
+    }
     if let Some(d) = &f.date {
         add(format!("Date: {}", date_label(d)), json!({"date": Null}));
     }

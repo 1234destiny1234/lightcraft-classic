@@ -146,6 +146,9 @@ impl Host {
 #[serde(default, rename_all = "camelCase")]
 pub struct EmbeddedPrefs {
     pub write_on_close: bool,
+    /// On Save Metadata to File, JPEG originals are written into the image file instead of getting an XMP
+    /// sidecar (#2810); other photos still get their sidecar. Off by default.
+    pub write_on_save: bool,
     pub rating: bool,
     pub label: bool,
     pub pick: bool,
@@ -164,6 +167,7 @@ impl Default for EmbeddedPrefs {
     fn default() -> Self {
         EmbeddedPrefs {
             write_on_close: false,
+            write_on_save: false,
             rating: true,
             label: true,
             pick: false,

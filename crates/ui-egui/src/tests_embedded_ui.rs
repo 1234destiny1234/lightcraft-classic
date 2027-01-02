@@ -531,3 +531,65 @@ fn the_quit_option_is_not_offered_on_android() {
     crate::settings_screen::reveal(&mut h, "check:settings.embeddedTitle");
     assert!(offers(&h, "check:settings.embeddedTitle") && !offers(&h, "check:settings.embeddedOnClose"));
 }
+
+/// Issue #2810: with writing into image files on Save on, a person's Save Metadata to File previews its JPEGs
+/// in the Metadata in Image Files window like Write Metadata into Image Files does, writes the file on confirm,
+/// and creates no XMP sidecar.
+#[test]
+fn save_metadata_to_file_writes_into_the_image_file_when_asked() {
+    let (dir, file, mut h) = retitled("save-in-file");
+    h.app.session.execute("library.embeddedMetadataPreferences", &json!({"writeOnSave": true})).unwrap();
+    run_item(&mut h.app, "photo.saveMetadataToFile", json!({})).unwrap();
+    let shown = wait(&mut h, |shown| shown.report["preview"] == true);
+    assert_eq!((shown.command.as_str(), &shown.report["plan"]["write"]), (WRITE, &json!(1)), "{}", shown.report);
+    assert!(says(&file, "Before"), "a preview writes nothing");
+    click(&mut h, "button:embeddedConfirm");
+    let shown = wait(&mut h, |shown| shown.report["preview"] == false);
+    assert_eq!(shown.report["written"], 1, "{}", shown.report);
+    assert!(says(&file, "After"));
+    assert!(!dir.join("a.xmp").exists(), "no XMP sidecar beside the JPEG");
+    assert_eq!(h.app.session.embedded_pending(), (0, 0));
+}
+
+/// Issue #2810: the preference is in Settings like the other image-file choices, and off at first.
+#[test]
+fn the_save_preference_is_in_settings() {
+    let (_dir, _file, mut h) = retitled("save-pref");
+    assert!(!h.app.session.embedded.write_on_save, "off at first");
+    h.app.ui.dialog = Some(Dialog::Settings { tab: "import".into() });
+    h.settle(T);
+    crate::settings_screen::reveal(&mut h, "check:settings.embeddedOnSave");
+    click(&mut h, "check:settings.embeddedOnSave");
+    h.settle(T);
+    assert!(h.app.session.embedded.write_on_save);
+    crate::settings_screen::reveal(&mut h, "check:settings.embeddedOnSave");
+    click(&mut h, "check:settings.embeddedOnSave");
+    h.settle(T);
+    assert!(!h.app.session.embedded.write_on_save);
+}
+
+/// Issue #2810: the filter bar's metadata status picker shows exactly the photos whose metadata changed in
+/// the catalog and is not yet saved to the file, once any photo has been checked.
+#[test]
+fn the_filter_bar_shows_what_waits_to_be_written() {
+    let (_dir, _file, mut h) = retitled("filter-bar");
+    let id = id_of(&h, "a.jpg");
+    in_library(&mut h);
+    h.size = egui::vec2(1800.0, 1000.0);
+    h.app.ui.filter_bar = true;
+    h.settle(T);
+    assert!(offers(&h, "dropdown:filter-embedded"), "the picker is there once a photo was checked");
+    click(&mut h, "dropdown:filter-embedded");
+    h.settle(T);
+    click(&mut h, "filterItem:embedded:1");
+    h.settle(T);
+    assert_eq!(h.app.session.filter.embedded.as_deref(), Some("pending"));
+    assert_eq!(visible(&mut h), [id]);
+    // (and back to any photo)
+    click(&mut h, "dropdown:filter-embedded");
+    h.settle(T);
+    click(&mut h, "filterItem:embedded:0");
+    h.settle(T);
+    assert_eq!(h.app.session.filter.embedded, None);
+    assert_eq!(visible(&mut h), [id]);
+}

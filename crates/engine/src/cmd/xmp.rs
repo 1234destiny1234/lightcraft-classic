@@ -1,6 +1,6 @@
 //! XMP sidecar commands: save/read metadata to/from files, sidecar preferences.
 
-use lcc_catalog::{PhotoId, XmpStatus};
+use lcc_catalog::{PhotoId, Source, XmpStatus};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, has_selection, str_param};
@@ -8,15 +8,81 @@ use crate::sidecar::{ForeignChange, LEFT_AS_IS_REASON, ReadItem, SidecarNaming, 
 use crate::sync::SyncSkipWhy;
 use crate::{Result, Session};
 
+/// The JPEG originals Save Metadata to File writes into their image files (#2810), when the preference is on:
+/// the ones that take part in image-file metadata. Every other photo keeps its XMP sidecar.
+fn to_image_files(s: &Session, ids: &[PhotoId]) -> Vec<PhotoId> {
+    if !s.embedded.write_on_save || s.host.has_files().is_err() {
+        return Vec::new();
+    }
+    ids.iter()
+        .copied()
+        .filter(|id| s.catalog.photo(*id).is_some_and(|photo| photo.embedded_unsupported().is_none()))
+        .collect()
+}
+
+/// Writes `ids` into their JPEG originals for [`save`], by the rows of the transfer: a photo whose file was
+/// rewritten names its file, one left or held back (or refused, in whole or part) is also failed with the
+/// transfer's reason, and one the file already agreed with counts only in `unchanged`. In chunks of the rows
+/// a transfer lists, so no row is lost.
+fn save_into_image_files(s: &mut Session, ids: &[PhotoId], overwrite: bool, written: &mut Vec<String>, failed: &mut Vec<Value>) -> usize {
+    let mut unchanged = 0usize;
+    for chunk in ids.chunks(500) {
+        let params = json!({"ids": chunk.iter().map(|id| id.0).collect::<Vec<_>>(), "confirm": true, "overwrite": overwrite});
+        let result = crate::embedded_sync::run(s, "photo.writeMetadataToImageFiles", crate::embedded_sync::Mode::ToFile, &params);
+        match result {
+            Err(e) => {
+                for id in chunk {
+                    failed.push(json!({"id": id.0, "error": e.to_string()}));
+                }
+            }
+            Ok(v) => {
+                unchanged = unchanged.saturating_add(v.get("unchanged").and_then(Value::as_u64).unwrap_or(0) as usize);
+                for row in v.get("photos").and_then(Value::as_array).into_iter().flatten() {
+                    let Some(id) = row.get("id").and_then(Value::as_u64).map(PhotoId) else { continue };
+                    let categories = |key: &str| row.get(key).and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+                    let why = row.get("why").or_else(|| row.get("error")).and_then(Value::as_str);
+                    let did_write = row.get("action").and_then(Value::as_str) == Some("write");
+                    if did_write
+                        && let Some(photo) = s.catalog.photo(id)
+                        && let Source::File { path } = &photo.source
+                    {
+                        written.push(path.clone());
+                    }
+                    if categories("held") || categories("left") || why.is_some() {
+                        let error = why.map_or_else(
+                            || {
+                                let mut what = Vec::new();
+                                for (key, word) in [("held", "held back"), ("left", "left as it is")] {
+                                    if categories(key) {
+                                        let names: Vec<&str> = row[key].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                                        what.push(format!("{}: {}", word, names.join(", ")));
+                                    }
+                                }
+                                format!("not (fully) written into the image file ({})", what.join("; "))
+                            },
+                            |w| w.to_string(),
+                        );
+                        failed.push(json!({"id": id.0, "error": error}));
+                    }
+                }
+            }
+        }
+    }
+    unchanged
+}
+
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let mut written = Vec::new();
     let mut merged = Vec::new();
     let mut backups = Vec::new();
     let mut failed = Vec::new();
     let ids = s.targets(p)?;
-    let owners = crate::sidecar::StemOwners::among(&s.catalog, &ids);
+    // (with the preference on, a JPEG original's metadata goes into the file itself, never a sidecar: #2810)
+    let in_files = to_image_files(s, &ids);
+    let sidecar_ids: Vec<PhotoId> = ids.iter().copied().filter(|id| !in_files.contains(id)).collect();
+    let owners = crate::sidecar::StemOwners::among(&s.catalog, &sidecar_ids);
     // (an automatic write still queued would land after these: settled once, and each photo recorded in step with its file)
-    for (id, result) in s.save_sidecars_settled(&ids, &owners, ForeignChange::Overwrite)? {
+    for (id, result) in s.save_sidecars_settled(&sidecar_ids, &owners, ForeignChange::Overwrite)? {
         match result {
             Ok(SidecarSaveOutcome::Written(r)) => {
                 let path = r.path.display().to_string();
@@ -32,7 +98,20 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
             Err(e) => failed.push(json!({"id": id.0, "error": e.to_string()})),
         }
     }
-    Ok(json!({"written": written, "merged": merged, "backups": backups, "failed": failed}))
+    let mut written_to_image_files = Vec::new();
+    let unchanged = if in_files.is_empty() {
+        0
+    } else {
+        // (a person's confirmed overwrite in the question a save asks, and a call's own overwrite, reach the file too)
+        let overwrite = p.get("confirmed").and_then(Value::as_bool) == Some(true) || p.get("overwrite").and_then(Value::as_bool) == Some(true);
+        save_into_image_files(s, &in_files, overwrite, &mut written_to_image_files, &mut failed)
+    };
+    let mut result = json!({"written": written, "merged": merged, "backups": backups, "failed": failed});
+    if !in_files.is_empty() {
+        result["writtenToImageFiles"] = json!(written_to_image_files);
+        result["unchangedInImageFiles"] = json!(unchanged);
+    }
+    Ok(result)
 }
 
 /// What reading sidecars onto photos did ([`read_files`]).
@@ -291,7 +370,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Metadata to File",
             ["Metadata"],
             Some("Cmd+S"),
-            "{ids?}: writes each photo's XMP sidecar (metadata + develop settings) next to the original, merged into an existing one (other apps' data kept; an unreadable one is backed up first) → {written: [path], merged: [path], backups: [{path, backup}], failed}",
+            "{ids?, confirmed?, overwrite?}: writes each photo's XMP sidecar (metadata + develop settings) next to the original, merged into an existing one (other apps' data kept; an unreadable one is backed up first). With `library.embeddedMetadataPreferences {writeOnSave: true}` a JPEG original instead gets the catalog's metadata written into the image file itself, as `photo.writeMetadataToImageFiles {confirm: true}` writes it (no sidecar, no develop settings; a category the file changed is left unless `overwrite` or `confirmed` is set) → {written: [path], merged: [path], backups: [{path, backup}], failed, writtenToImageFiles?: [path], unchangedInImageFiles?: n}",
             has_selection,
             save
         ),

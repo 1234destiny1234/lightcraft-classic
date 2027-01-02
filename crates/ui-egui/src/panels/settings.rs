@@ -1513,6 +1513,14 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             } else if check(ui, "settings.embeddedOnClose", &mut e.write_on_close, "Write pending metadata into image files when quitting") {
                 let _ = app.run(PREFS, json!({"writeOnClose": e.write_on_close}));
             }
+            if check(
+                ui,
+                "settings.embeddedOnSave",
+                &mut e.write_on_save,
+                "Write metadata into image files on Save Metadata to File (JPEG originals only, no XMP sidecar for them)",
+            ) {
+                let _ = app.run(PREFS, json!({"writeOnSave": e.write_on_save}));
+            }
             hint(ui, t, crate::i18n::tr("Compared, read and written:"));
             if check(ui, "settings.embeddedRating", &mut e.rating, "Rating") {
                 let _ = app.run(PREFS, json!({"rating": e.rating}));
