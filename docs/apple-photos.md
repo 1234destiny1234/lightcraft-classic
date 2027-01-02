@@ -8,12 +8,13 @@ Exported files can be added to Apple Photos, optionally into a top-level album (
 - **Control / MCP / CLI:**
   - `app.export {…, addToPhotos: true, photosAlbum?: "Name"}` (`applePhotos` field in result; failed Photos step does not fail `app.export`).
   - `lcc-cli render in.dng -o out.jpg --opt addToPhotos=true --opt photosAlbum=Name` (exits with error if Photos fails).
-  - `export.addToPhotos {paths: [abs_paths], album?, wait?}`
+  - `export.addToPhotos {paths: [abs_paths], album?, wait?}` (waiting, a failure is the error `photosImportFailed` with the job in `errorData`: [control-protocol.md](control-protocol.md) → Error replies).
   - `export.photosImports` / `export.photosImports {job}`
 
 ## Execution & Concurrency
 
-- **Job states:** `{job, running, requested, album}` + `{imported, ids, warning?}` | `{error}` | `{skipped, cancelled?}` (`exporting: true` while writing).
+- **Job states:** `{job, running, requested, album}` + `{imported, ids, warning?}` | `{error, imported?, ids?, filesSent?}` | `{skipped, cancelled?}` (`exporting: true` while writing).
+- **Partial failure:** with more than 200 files, a failure of a later batch gives `error` with `imported` and `ids` (what the finished batches added) and `filesSent` (the files in those batches, in request order). Photos may also have some or all of the batch that failed: check there before adding those again.
 - **Desktop:** Never blocks UI thread (`wait: true` refused). Returns `{running: true}` immediately; shows toast on completion.
 - **Headless (CLI/MCP/snapshot):** Waits by default (`wait: false` returns running job, but process exit still waits for active imports up to 3 h 1 m total).
 - **Single-import lock:** Only one import runs or is reserved by an export at a time; concurrent requests fail immediately with the blocking job id.

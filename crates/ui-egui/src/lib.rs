@@ -57,6 +57,7 @@ pub mod comments_ui {
 
     pub fn show(_: &mut crate::LccApp, _: &egui::Context) {}
 }
+mod computer;
 pub mod control;
 pub mod control_channel;
 pub mod creations_ui;
@@ -79,6 +80,7 @@ mod enhance_pump;
 pub mod enhance_ui;
 mod export_detail;
 mod export_fit;
+mod export_hdr;
 pub mod export_module;
 mod export_picture;
 pub mod export_popup;
@@ -100,6 +102,7 @@ pub mod help_overlay;
 pub mod i18n;
 pub mod icons;
 pub mod import;
+mod import_check;
 pub mod import_report;
 mod import_screen;
 pub mod import_tab;
@@ -111,6 +114,7 @@ pub mod lightroom_destination;
 pub mod lightroom_import;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lightroom_publish;
+mod lightroom_review;
 #[cfg(not(target_arch = "wasm32"))]
 mod lightroom_streamed;
 pub mod links;
@@ -163,6 +167,7 @@ pub mod reload;
 pub mod render;
 pub mod render_dng_task;
 pub mod run_presets_ui;
+pub mod screen_modes;
 pub mod second_swap;
 pub mod settings_screen;
 mod settings_search;
@@ -353,6 +358,8 @@ mod tests_enter_in_dialog_fields;
 #[cfg(test)]
 mod tests_error_kinds;
 #[cfg(test)]
+mod tests_error_messages;
+#[cfg(test)]
 mod tests_esc_in_fields;
 #[cfg(test)]
 mod tests_example_machine;
@@ -427,11 +434,17 @@ mod tests_hover_pointer;
 #[cfg(test)]
 mod tests_i18n_coverage;
 #[cfg(test)]
+mod tests_i18n_english;
+#[cfg(test)]
 mod tests_i18n_sweep;
+#[cfg(test)]
+mod tests_id_clash;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests_immich_ui;
 #[cfg(test)]
 mod tests_import_body_profiles;
+#[cfg(test)]
+mod tests_import_check;
 #[cfg(test)]
 mod tests_import_drives;
 #[cfg(test)]
@@ -484,6 +497,8 @@ mod tests_libtools;
 mod tests_lightroom_destination;
 #[cfg(test)]
 mod tests_lightroom_publish;
+#[cfg(test)]
+mod tests_lightroom_review;
 #[cfg(test)]
 mod tests_lightroom_streamed;
 #[cfg(test)]
@@ -643,9 +658,15 @@ mod tests_rules_editor;
 #[cfg(test)]
 mod tests_sam_setup;
 #[cfg(test)]
+mod tests_screen_managed;
+#[cfg(test)]
+mod tests_screen_modes;
+#[cfg(test)]
 mod tests_scroll;
 #[cfg(test)]
 mod tests_second_menu;
+#[cfg(test)]
+mod tests_second_palette;
 #[cfg(test)]
 mod tests_second_swap;
 #[cfg(test)]
@@ -788,6 +809,18 @@ const MASK_ADJUST_HIDE_MS: u64 = 250;
 const MASK_SELECT_PEEK_MS: u64 = 2000;
 /// The `path` of a display profile read from the screen rather than chosen as a file.
 pub const SCREEN_PROFILE: &str = "screen";
+
+/// How Windows converts the colours of the window's monitor ([`Services::screen_managed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenManaged {
+    /// The monitor is in HDR (before Windows 11 24H2 also: automatic colour management).
+    Hdr,
+    /// Automatic colour management in SDR.
+    AutoColour,
+}
+
+/// [`Services::screen_managed`]: `None` while the monitor profile is ChromaForge's to apply.
+pub type ScreenManagedFn = Box<dyn FnMut() -> Option<ScreenManaged>>;
 
 pub type PickFiles = Box<dyn FnMut() -> Vec<String>>;
 /// A save dialog: suggested file name → chosen path (`None` = cancelled).
@@ -952,9 +985,17 @@ pub struct Services {
     pub screen_profile: Option<ScreenProfileFn>,
     /// With it, `screen_profile` is read for a new screen only once the window rests there.
     pub screen_monitor: Option<ScreenMonitorFn>,
+    /// Windows only: whether Windows converts the colours of the window's monitor itself (HDR, or automatic colour
+    /// management). No monitor profile is used then, a chosen one neither. `None` on every other platform.
+    pub screen_managed: Option<ScreenManagedFn>,
     /// Whether a click in a background window also acts or only brings the window forward
     /// (Settings ▸ Interface; macOS only, where the choice exists).
     pub background_clicks: Option<BackgroundClicksFn>,
+    /// Changes the window's screen mode in place (macOS). `None`: the screen modes and Full Screen Preview use the
+    /// system's full screen.
+    pub window_modes: Option<Box<dyn screen_modes::WindowModes>>,
+    /// Keeps the Secondary Display's window a palette of the main one (macOS). `None`: it is a plain window.
+    pub second_palette: Option<Box<dyn panels::second_palette::Palette>>,
     /// Save dialog for an exported `.lcpreset` file.
     pub save_preset_file: Option<SaveFile>,
     /// Open dialog for a keyword list file (`.txt`, Photo Supreme's `.utf8`; File ▸ Import Keywords…).
@@ -1287,7 +1328,7 @@ pub(crate) fn json_set(v: &mut Value, key: &str, value: Value) {
 
 pub struct LccApp {
     /// Draw a made-up computer's details instead of this one's ([`example_machine`]).
-    pub example_machine: bool,
+    pub example_machine: Option<Box<example_machine::Machine>>,
     /// Per-catalog-revision caches of library-wide results the panels show every frame
     /// (expensive on big libraries).
     pub caches: Caches,
@@ -1326,6 +1367,8 @@ pub struct LccApp {
     pub notices: Vec<String>,
     /// Those of [`LccApp::notices`] that are about an AI model, so their window is titled for it.
     pub model_notices: Vec<String>,
+    /// Those about a spot left out of a picture, titled likewise.
+    pub spot_notices: Vec<String>,
     /// Quitting (or a catalog switch) was stopped to ask first: changes couldn't be saved, or tasks are running.
     pub quit_prompt: Option<QuitPrompt>,
     /// Quit Anyway was chosen: the window may close with unsaved changes.
@@ -1433,6 +1476,9 @@ pub struct LccApp {
     /// The pass ([`egui::Context::cumulative_pass_nr`]) in which [`LccApp::report_once`] last told of a failure: a click or a
     /// drag that runs several commands is one interaction, and tells of its first failure once.
     reported_pass: Option<u64>,
+    /// The last command that failed, with its message, so that the message can be shown with what failed
+    /// ([`LccApp::as_shown`]).
+    failed_command: Option<(String, String)>,
     /// The camera roll being listed for `file.addCameraRoll` (`camera_roll::poll`).
     pub(crate) pending_camera_roll: Option<std::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
     /// The watched camera roll's listing in flight (`camera_roll::watch_tick`), apart from
@@ -1571,7 +1617,7 @@ pub struct LccApp {
     pub enhance: enhance_ui::EnhanceUi,
     /// An import in progress (the import review dialog's batches).
     pub import: Option<import::ImportTask>,
-    /// The last import's XMP warnings (File ▸ More Imports ▸ Import Warnings…).
+    /// The last import's XMP warnings (File ▸ More Imports ▸ Import Report…).
     pub import_report: Option<import_report::Report>,
     /// The notice that the engine opened the library again after an internal error, shown until it is dismissed
     /// ([`torn_notice`]).
@@ -1614,6 +1660,10 @@ pub struct LccApp {
     pub(crate) lightroom_result: Option<state::Dialog>,
     /// The import review of a finished scan, waiting for another dialog to close.
     pub(crate) review_pending: Option<state::Dialog>,
+    /// The import review's background check of its files.
+    // (the web build reads every file before the review opens: nothing to poll there)
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) import_check: Option<import_check::ImportCheck>,
     /// The library generation the window title and the recent list were last updated for.
     pub shown_library: Option<u64>,
     /// A background export in progress.
@@ -1645,6 +1695,8 @@ pub struct LccApp {
     /// Full Screen Preview (F) put the window into full screen itself: leaving the preview takes
     /// the window back out (issue #2: the preview must cover the taskbar). `None` = no preview.
     preview_window: Option<bool>,
+    /// The window's screen mode, on a host that changes it in place.
+    pub screen_modes: screen_modes::State,
     /// The open catalog's window records, saved with it and applied when it opens.
     pub catalog_windows: window_config::CatalogWindows,
     /// The open catalog's side column widths, per module, saved with it ([`panel_widths`]).
@@ -1686,6 +1738,8 @@ pub struct LccApp {
     /// The Export screen's preview's HDR texture ([`export_preview`]), while it has one: freed
     /// when the screen closes or the preview shows SDR.
     pub export_preview_hdr: Option<egui::TextureId>,
+    /// The Export tab shows the SDR picture of an HDR file rather than the HDR one ([`export_hdr`]).
+    pub(crate) export_tab_sdr: bool,
     /// The Export tab's picture ([`export_picture`]).
     pub(crate) export_picture: export_picture::Picture,
     /// Its zoom and pan ([`export_zoom`]).
@@ -1714,6 +1768,10 @@ pub struct LccApp {
     pub(crate) screen_profile_read: Option<f64>,
     /// The screen ([`Services::screen_monitor`]) whose profile is in use.
     pub(crate) screen_monitor: Option<u64>,
+    /// What [`Services::screen_managed`] last answered.
+    pub(crate) screen_managed: Option<ScreenManaged>,
+    /// The chosen display profile, loaded: not in use while [`Self::screen_managed`] is set.
+    pub(crate) chosen_display: Option<std::sync::Arc<lcc_engine::display::Display>>,
     /// A screen the window is on its way to: (screen, where the window is, since when).
     screen_monitor_moving: Option<(u64, Option<egui::Rect>, f64)>,
     /// The background-click choice last passed to `services.background_clicks`.
@@ -1955,7 +2013,7 @@ impl LccApp {
             immich: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             peer_sync: Default::default(),
-            example_machine: false,
+            example_machine: None,
             print: Default::default(),
             map: Default::default(),
             help: Default::default(),
@@ -1978,6 +2036,7 @@ impl LccApp {
             headless_host: false,
             notices: vec![],
             model_notices: vec![],
+            spot_notices: vec![],
             quit_prompt: None,
             quit_confirmed: false,
             task_drain: None,
@@ -2024,6 +2083,7 @@ impl LccApp {
             pending_picks: vec![],
             pending_job: None,
             reported_pass: None,
+            failed_command: None,
             pending_camera_roll: None,
             pending_camera_roll_watch: None,
             camera_roll_watch_at: None,
@@ -2107,6 +2167,7 @@ impl LccApp {
             onboarding: Default::default(),
             lightroom_result: None,
             review_pending: None,
+            import_check: None,
             shown_library: None,
             export: None,
             export_queue: Default::default(),
@@ -2124,6 +2185,7 @@ impl LccApp {
             clipping_hover: None,
             window_is_fullscreen: false,
             preview_window: None,
+            screen_modes: Default::default(),
             catalog_windows: Default::default(),
             panel_widths: Default::default(),
             second_host: Default::default(),
@@ -2140,6 +2202,7 @@ impl LccApp {
             startup_update_check: false,
             hdr_display_sdr: false,
             export_preview_hdr: None,
+            export_tab_sdr: false,
             export_picture: Default::default(),
             export_zoom: Default::default(),
             hdr_headroom: None,
@@ -2154,6 +2217,8 @@ impl LccApp {
             screen_profile: None,
             screen_profile_read: None,
             screen_monitor: None,
+            screen_managed: None,
+            chosen_display: None,
             screen_monitor_moving: None,
             background_clicks_applied: None,
             background_clicks_failed: None,
@@ -2259,7 +2324,9 @@ impl LccApp {
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
         let params = Self::as_a_person(id, params);
         let again = Self::asked_again(id, &params);
-        self.run_typed(id, params).or_else(|e| self.ask_about(id, again, e))
+        self.run_typed(id, params).or_else(|e| self.ask_about(id, again, e)).inspect_err(|message| {
+            self.failed_command = Some((id.to_string(), message.clone()));
+        })
     }
 
     /// What a yes to the question of a large job or a catalog import runs again (kept only where it would).
@@ -2293,7 +2360,10 @@ impl LccApp {
             Err(e) if e.kind == ErrorKind::Cancelled => None,
             Err(e) => match self.ask_about(id, again, e) {
                 Ok(reply) => Some(reply),
-                Err(message) => self.report_once(ctx, Err::<Value, String>(message)),
+                Err(message) => {
+                    self.failed_command = Some((id.to_string(), message.clone()));
+                    self.report_once(ctx, Err::<Value, String>(message))
+                }
             },
         }
     }
@@ -2336,7 +2406,7 @@ impl LccApp {
                     return Ok(serde_json::json!({"asked": true, "dialog": "printReview"}));
                 }
                 Some(Question::Import(question)) => {
-                    self.ui.dialog = Some(lightroom_ask::dialog(*question, false, id, params));
+                    self.ui.dialog = Some(lightroom_ask::dialog(self, *question, false, id, params));
                     return Ok(serde_json::json!({"asked": true, "dialog": "lightroomQuestion"}));
                 }
                 None => {}
@@ -2372,6 +2442,9 @@ impl LccApp {
         let result = self.run_typed_inner(id, params);
         // Grid is in one place: a command that put it on both displays hands it to whoever asked
         second_swap::reconcile(self, before);
+        if let Err(e) = &result {
+            self.failed_command = Some((id.to_string(), e.message.clone()));
+        }
         result
     }
 
@@ -2644,6 +2717,8 @@ impl LccApp {
         match &r {
             Err(e) => {
                 log::warn!("{id}: {e}");
+                // recorded here too: the toasts below come before this command returns
+                self.failed_command = Some((id.to_string(), e.message.clone()));
                 self.ui.status = e.message.clone();
                 self.ui.status_refusal = (e.message.clone(), self.ui.status_refusal.1.wrapping_add(1));
                 // no detector yet: offer it (its terms first) instead of only saying so
@@ -2669,7 +2744,8 @@ impl LccApp {
                             ctx.request_repaint();
                         }
                     } else {
-                        self.ui.show_toast(Toast::new(ToastKind::Error, e.message.clone(), now));
+                        let text = self.as_shown(e.message.clone());
+                        self.ui.show_toast(Toast::new(ToastKind::Error, text, now));
                     }
                 } else if id == "photo.aiKeywords" {
                     let now = self.tasks.repaint.as_ref().map(|ctx| ctx.input(|i| i.time)).unwrap_or(self.last_time);
@@ -2688,7 +2764,8 @@ impl LccApp {
                             ctx.request_repaint();
                         }
                     } else {
-                        self.ui.show_toast(Toast::new(ToastKind::Error, e.message.clone(), now));
+                        let text = self.as_shown(e.message.clone());
+                        self.ui.show_toast(Toast::new(ToastKind::Error, text, now));
                     }
                 } else if id == "photo.autoOrient" {
                     let now = self.tasks.repaint.as_ref().map(|ctx| ctx.input(|i| i.time)).unwrap_or(self.last_time);
@@ -2727,7 +2804,8 @@ impl LccApp {
                             }
                         }
                         _ => {
-                            self.ui.show_toast(Toast::new(ToastKind::Error, e.message.clone(), now));
+                            let text = self.as_shown(e.message.clone());
+                            self.ui.show_toast(Toast::new(ToastKind::Error, text, now));
                         }
                     }
                 }
@@ -3105,7 +3183,27 @@ impl LccApp {
 
     /// A toast for an error the user has to read and act on. For a `Result`, use [`LccApp::report`].
     pub fn toast_error(&mut self, ctx: &egui::Context, text: impl Into<String>) {
+        let text = self.as_shown(text.into());
         self.toast_as(ctx, ToastKind::Error, text);
+    }
+
+    /// Note that engine command `id`, run on the session directly (so [`LccApp::run`] didn't see it), failed with
+    /// `message`: a toast or status line of that message then says first what failed. Call it before the toast.
+    pub(crate) fn command_failed(&mut self, id: &str, message: impl Into<String>) {
+        self.failed_command = Some((id.to_string(), message.into()));
+    }
+
+    /// `text` as a person reads it on a toast or the status line: translated when it can be
+    /// ([`command_error::translated`]), else the message of the command that failed last says first what failed
+    /// ([`command_error::with_lead_in`]), and anything else stays as it is.
+    pub(crate) fn as_shown(&self, text: String) -> String {
+        if let Some(translated) = command_error::translated(&text) {
+            return translated;
+        }
+        match &self.failed_command {
+            Some((id, message)) if *message == text => command_error::with_lead_in(id, text),
+            _ => text,
+        }
     }
 
     /// [`LccApp::report`] for the several commands of one interaction: a click or a drag whose first command failed would
@@ -3490,7 +3588,11 @@ impl LccApp {
         popup_typeahead::navigate(ctx);
         self.popup_held = popup_typeahead::held_key(ctx);
         i18n::set_language(self.ui.language);
-        self.frame_log.clear();
+        // (a frame egui lays out a second time, `request_discard`, runs this again with its input events gone: what the
+        // first pass ran stays)
+        if ctx.current_pass_index() == 0 {
+            self.frame_log.clear();
+        }
         // (a frame that focuses, unfocuses, hides or shows the window says so in its log, and is timed)
         if let Some(what) = self.focus_watch.observe(focus_watch::WindowState::of(ctx), self.perf.host_frame_ms) {
             self.note_ran(what);
@@ -3563,6 +3665,7 @@ impl LccApp {
             self.export_picture.forget();
             self.export_zoom.forget();
         }
+        export_hdr::tidy(self);
         // a session saved on the Export module opens on Library in the new look, where Export is a popup
         if self.ui.module == module::ModuleId::Export && self.compact() {
             let _ = self.run("module.library", serde_json::json!({}));
@@ -3681,6 +3784,7 @@ impl LccApp {
         self.lap(&mut lap, "logic.renders");
         merge::poll(self, ctx);
         import::poll_scan(self, ctx);
+        import_check::poll(self, ctx);
         self.lap(&mut lap, "logic.folderRead");
         sync::poll(self, ctx);
         sync::poll_run(self, ctx);
@@ -3751,7 +3855,7 @@ impl LccApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(folder) = self.session.import_defaults.auto_active_folder().cloned() {
-            const LABEL: &str = "Auto Import";
+            const LABEL: &str = lcc_brand::msgid("Auto Import");
             let now = ctx.input(|i| i.time);
             if ready
                 && now - self.ui.auto_import_at >= 3.0
@@ -4124,12 +4228,12 @@ impl LccApp {
             let path = self.ui.settings.display_profile.clone();
             match lcc_engine::display::Display::load_opt(&path) {
                 Ok(d) => {
-                    self.renderer.set_display(d);
+                    self.set_chosen_display(d);
                     self.display_error = None;
                 }
                 Err(msg) => {
                     // a profile that can't be used: previews are sRGB, the setting is kept
-                    self.renderer.set_display(None);
+                    self.set_chosen_display(None);
                     log::warn!("display profile: {msg}");
                     self.toast_error(ctx, format!("{}: {msg}", crate::i18n::tr("Display profile not used")));
                     self.display_error = Some(msg);
@@ -4141,13 +4245,21 @@ impl LccApp {
             self.screen_profile_read = None;
             self.screen_monitor = None;
         }
-        if self.ui.settings.display_profile.is_empty() {
-            self.follow_screen_profile(ctx);
-        }
+        self.follow_screen_profile(ctx);
         self.apply_background_clicks(ctx);
         if let Some(fs) = ctx.input(|i| i.viewport().fullscreen) {
             self.window_is_fullscreen = fs;
         }
+        if screen_modes::in_place(self) {
+            screen_modes::follow(self, ctx);
+        } else {
+            self.follow_window_fullscreen(ctx);
+        }
+        panels::second_palette::follow(self, ctx);
+    }
+
+    /// A host whose screen modes are the system's full screen: the window follows what they and the preview ask for.
+    fn follow_window_fullscreen(&mut self, ctx: &egui::Context) {
         // Full Screen Preview covers the whole screen: the window goes full screen with it and
         // comes back when it ends, unless it was already full screen (then it stays)
         match (self.ui.fullscreen, self.preview_window) {
@@ -4175,16 +4287,49 @@ impl LccApp {
     /// While no display profile is chosen, show previews through the profile of the screen the
     /// window is on (`services.screen_profile`), read about once a second so moving the window to
     /// another screen is followed. Without the service (or a profile) the display is sRGB.
+    ///
+    /// Where Windows says it converts a monitor's colours itself (`services.screen_managed`), no profile is used on
+    /// it, and a chosen one comes back on the next monitor where it doesn't. The mode is asked with the profile, about once
+    /// a second, so a switch on the same monitor is followed too.
     fn follow_screen_profile(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
-        if self.services.screen_profile.is_none() || !self.screen_monitor_rests(ctx, now) {
+        let chosen = !self.ui.settings.display_profile.is_empty();
+        // (a chosen profile depends on the screen only where Windows can take the colours over)
+        let follows = if chosen {
+            self.services.screen_managed.is_some()
+        } else {
+            self.services.screen_profile.is_some() || self.services.screen_managed.is_some()
+        };
+        if !follows || !self.screen_monitor_rests(ctx, now) {
             return;
         }
         if self.screen_profile_read.is_some_and(|t| (0.0..1.0).contains(&(now - t))) {
             return;
         }
         self.screen_profile_read = Some(now);
+        self.read_screen_managed();
         self.apply_screen_profile();
+    }
+
+    /// Ask whether Windows converts the colours of the window's monitor, and put the chosen profile out of use or
+    /// back accordingly.
+    pub(crate) fn read_screen_managed(&mut self) {
+        if self.services.screen_managed.is_none() {
+            return;
+        }
+        self.screen_managed = self.services.screen_managed.as_mut().and_then(|managed| managed());
+        if !self.ui.settings.display_profile.is_empty() {
+            self.set_chosen_display(self.chosen_display.clone());
+        } else if self.screen_managed.is_some() {
+            self.renderer.set_display(None);
+            self.screen_profile = None;
+        }
+    }
+
+    /// Keep `display` as the chosen profile, and show through it unless Windows converts the colours.
+    pub(crate) fn set_chosen_display(&mut self, display: Option<std::sync::Arc<lcc_engine::display::Display>>) {
+        self.renderer.set_display(display.clone().filter(|_| self.screen_managed.is_none()));
+        self.chosen_display = display;
     }
 
     /// Whether the screen's profile may be read now: not while the window is minimised, or on its way to another
@@ -4267,8 +4412,8 @@ impl LccApp {
 
     /// Read the screen's profile now and show previews through it (sRGB without one).
     pub(crate) fn apply_screen_profile(&mut self) {
-        // a chosen profile is never replaced
-        if !self.ui.settings.display_profile.is_empty() {
+        // a chosen profile is never replaced, and none is read where Windows converts the colours
+        if !self.ui.settings.display_profile.is_empty() || self.screen_managed.is_some() {
             return;
         }
         let Some(read) = self.services.screen_profile.as_mut() else { return };
@@ -4310,6 +4455,7 @@ impl LccApp {
         // (on what egui gets: the Modern layout's scroller holds presses back)
         self.touch_cancel.end(raw);
         view_state::mirror_input(self, raw);
+        panels::second_palette::filter(self, raw);
         // (after the mirroring: it asks what is under the pointer, where egui will see it)
         self.popup_shield.filter(raw);
     }
@@ -4638,12 +4784,9 @@ impl LccApp {
         }
         self.place_names_outcome(&ctx);
         if self.ui.fullscreen {
-            // full-screen preview: the photo alone on black (the running tasks still say so,
-            // quietly, top right)
+            // full-screen preview: the photo's pixels alone on black; only what needs an answer (dialogs, errors)
+            // comes over it
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(egui::Color32::BLACK)).show(ui, |ui| panels::detail::show(self, ui));
-            if !slideshow_show::full_screen_playing(self) {
-                panels::activity::fullscreen(self, &ctx);
-            }
             panels::second::show(self, &ctx);
             panels::notices::show(self, &ctx);
             panels::dialogs::show(self, &ctx);

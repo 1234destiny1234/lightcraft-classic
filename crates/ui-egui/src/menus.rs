@@ -164,8 +164,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.visualizeHdr", "Visualize HDR", None, "View>Loupe Info"),
     // {on?}: HDR edits shown in HDR on an HDR display (off: their SDR rendition everywhere)
     ("view.hdrPreview", "HDR Preview", None, "View>Loupe Info"),
-    // {hdr?: bool}: the Export screen's preview shows an HDR export's HDR rendition on an HDR display
-    // (SDR otherwise; no menu item: the screen's own SDR | HDR choice)
+    // {hdr?: bool, target?: "dialog" | "tab"}: the Export dialog's preview (the default), or the Export module's,
+    // shows an HDR export's HDR rendition on an HDR display (no menu item: each has its own SDR | HDR choice)
     ("export.previewMode", "Export preview: HDR mode", None, ""),
     ("view.colorReadout", "Color Readout", None, ""),
     ("view.colorReadoutRgb", "Show RGB Color Values", None, "View>Loupe Info"),
@@ -279,7 +279,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("mask.solo", "Solo Mode in Masks", None, "Window>Edit Panels"),
     ("tool.brush", "Brush", Some("B"), "Window>Tools"),
     ("tool.linear", "Linear Gradient", Some("L"), "Window>Tools"),
-    ("tool.radial", "Radial Gradient", Some("R"), "Window>Tools"),
+    ("tool.radial", lcc_brand::msgid("Radial Gradient"), Some("R"), "Window>Tools"),
     // {new?: bool, toggle?: bool}: arms the Path (points and curves) or Lasso (a freehand outline) for a new mask (#1613)
     ("tool.path", "Path Mask", None, "Window>Tools"),
     ("tool.lasso", "Lasso Mask", None, "Window>Tools"),
@@ -922,7 +922,7 @@ fn prompt_command(app: &mut LccApp, p: &Value) -> Result<Value, String> {
 pub(crate) fn contact_sheet_command(app: &mut LccApp, p: &Value) -> Result<Value, CommandError> {
     let id = "app.contactSheet";
     if app.export.is_some() {
-        return Err("an export is already running".into());
+        return Err(lcc_brand::msgid("an export is already running").into());
     }
     let mut params = p.clone();
     if p.get("path").is_none() {
@@ -1214,10 +1214,27 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(json!({"on": app.ui.hdr_preview, "hdrDisplay": app.hdr_headroom.is_some()}))
         }
         "export.previewMode" => {
-            // {hdr?: bool}; no params toggles. The Export screen's preview shows an HDR export's HDR rendition
-            // on an HDR display (else its SDR rendition, with a line saying why).
-            app.ui.export_preview_hdr = p.get("hdr").and_then(Value::as_bool).unwrap_or(!app.ui.export_preview_hdr);
-            Ok(json!({"hdr": app.ui.export_preview_hdr, "hdrDisplay": app.hdr_headroom.is_some()}))
+            // {hdr?: bool, target?: "dialog" | "tab"}; no `hdr` toggles, no `target` means the dialog. The Export
+            // dialog's preview, or the Export module's, shows an HDR export in HDR on an HDR display (else its SDR
+            // picture, with a line saying why). Each keeps its own choice until the app closes: the dialog starts with
+            // SDR, the tab with HDR. Choosing HDR on the tab also tries a failed HDR upload again.
+            let asked = p.get("hdr").and_then(Value::as_bool);
+            let hdr = match p.get("target").map(Value::as_str) {
+                None | Some(Some("dialog")) => {
+                    app.ui.export_preview_hdr = asked.unwrap_or(!app.ui.export_preview_hdr);
+                    app.ui.export_preview_hdr
+                }
+                Some(Some("tab")) => {
+                    let hdr = asked.unwrap_or(app.export_tab_sdr);
+                    app.export_tab_sdr = !hdr;
+                    if hdr {
+                        app.export_picture.tries = Default::default();
+                    }
+                    hdr
+                }
+                Some(_) => return Some(Err("export.previewMode: `target` is dialog or tab".to_owned())),
+            };
+            Ok(json!({"hdr": hdr, "hdrDisplay": app.hdr_headroom.is_some()}))
         }
         "view.faceBoxes" => {
             app.ui.face_boxes = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.face_boxes);
@@ -1421,9 +1438,13 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         }
         "view.enterFullScreen" => {
             // applied by the host's frame logic (it knows the window's current state)
-            let on = p.get("on").and_then(Value::as_bool);
-            app.ui.window_fullscreen = Some(on.unwrap_or(!app.window_is_fullscreen));
-            Ok(json!({"windowFullscreen": app.ui.window_fullscreen}))
+            let on = p.get("on").and_then(Value::as_bool).unwrap_or(!app.window_is_fullscreen);
+            if crate::screen_modes::in_place(app) {
+                crate::screen_modes::request_native(app, on);
+            } else {
+                app.ui.window_fullscreen = Some(on);
+            }
+            Ok(json!({"windowFullscreen": on}))
         }
         "view.infoOverlay" => {
             app.ui.info_overlay = match p.get("mode").and_then(Value::as_str) {
@@ -2808,7 +2829,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             } else {
                 let prev = app.session.last_export.clone().unwrap_or_default();
                 let u = |k: &str, d: u64| prev.get(k).and_then(Value::as_u64).unwrap_or(d);
-                let dir = prev.get("dir").and_then(Value::as_str).map(str::to_string).unwrap_or_else(crate::control::default_export_dir);
+                let dir = prev.get("dir").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| crate::computer::export_dir(app));
                 // stored settings: a depth the format lacks (saved before #1952) opens at the format's own
                 let mut opts = lcc_engine::export::ExportOptions::from_json(&lcc_engine::export::ExportOptions::known_keys_only(&prev));
                 // never exported: no folder picked for the person, it is asked for when the export
@@ -3158,7 +3179,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         }
         "library.browse" if !cfg!(target_arch = "wasm32") => {
             if crate::lightroom_import::is_running(app) {
-                return Some(Err("finish Lightroom catalog import before browsing folders".into()));
+                return Some(Err(lcc_brand::msgid("finish Lightroom catalog import before browsing folders").into()));
             }
             // listed and read in the background (see `import::browse`)
             let path = p.get("path").and_then(Value::as_str)?;
@@ -3167,7 +3188,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         }
         "dialog.import" => {
             if crate::lightroom_import::is_running(app) {
-                return Some(Err("finish Lightroom catalog import before adding photos".into()));
+                return Some(Err(lcc_brand::msgid("finish Lightroom catalog import before adding photos").into()));
             }
             if let Some(path) = p.get("path").and_then(Value::as_str) {
                 let subfolders = p.get("subfolders").and_then(Value::as_bool).unwrap_or(true);
@@ -3194,7 +3215,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         }
         "file.addPhotos" => {
             if crate::lightroom_import::is_running(app) {
-                return Some(Err("finish Lightroom catalog import before adding photos".into()));
+                return Some(Err(lcc_brand::msgid("finish Lightroom catalog import before adding photos").into()));
             }
             let paths = match p.get("paths").and_then(Value::as_array) {
                 Some(a) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
@@ -3215,6 +3236,14 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             import_into_album(app, p, r)
         }
         "file.importLightroom" => {
+            // (chosen at the window: whoever chose it is there to be asked about its label names)
+            let mut p = p.clone();
+            if p.get("path").is_none()
+                && let Some(o) = p.as_object_mut()
+            {
+                o.entry("reviewLabels").or_insert(Value::Bool(true));
+            }
+            let p = &p;
             // where the catalog goes (#2672): checked before a file dialog opens
             let req = match crate::lightroom_destination::Request::parse(p) {
                 Ok(req) => req,
@@ -3294,7 +3323,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             let Some(folder) = folder else { return Some(Ok(Value::Null)) };
             // the search (checking every photo's file, walking the folder) runs on a worker thread;
             // the relinking happens back here, as one undo step
-            const LABEL: &str = "Find Missing Photos";
+            const LABEL: &str = lcc_brand::msgid("Find Missing Photos");
             if app.tasks.is_running(LABEL) {
                 return Some(Err("Find Missing Photos is already searching".into()));
             }
@@ -3371,7 +3400,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         "library.validateDng" => {
             // Library ▸ Validate DNG Files: the selection's DNGs have their raw-image digest recomputed on a worker
             // thread (cancel from the activity row); the answer is a dialog listing the damaged and unverifiable files
-            const LABEL: &str = "Validate DNG Files";
+            const LABEL: &str = lcc_brand::msgid("Validate DNG Files");
             let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
             if app.tasks.is_running(LABEL) {
                 return Some(Err("Validate DNG Files is already running".into()));
@@ -3493,7 +3522,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 Some(x) => x.to_string(),
                 None => match lcc_engine::devices::devices_now().into_iter().next() {
                     Some(d) => d.path,
-                    None => return Some(Err("no camera or memory card found".into())),
+                    None => return Some(Err(lcc_brand::msgid("no camera or memory card found").into())),
                 },
             };
             // Cull before import on: the card's photos are browsed there, for culling before the import
@@ -3791,6 +3820,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             };
             let r = app.session.execute("keyword.export", &json!({"path": path})).map_err(|e| e.to_string());
             if let Err(e) = &r {
+                app.command_failed("keyword.export", e.clone());
                 app.toast_error(&ctx, e.clone());
             }
             if let Ok(v) = &r {
@@ -3910,7 +3940,10 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             let r = app.session.execute("mask.exportEffects", &params).map_err(|e| e.to_string());
             match &r {
                 Ok(v) => app.toast(&ctx, crate::i18n::tr_format!("Exported {} effect preset{}", v["count"], if v["count"] == 1 { "" } else { "s" })),
-                Err(e) => app.toast_error(&ctx, e.clone()),
+                Err(e) => {
+                    app.command_failed("mask.exportEffects", e.clone());
+                    app.toast_error(&ctx, e.clone());
+                }
             }
             return Some(r);
         }
@@ -3952,7 +3985,10 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                     app.toast(&ctx, crate::i18n::tr_format!("Exported the camera profile for {}", v["model"].as_str().unwrap_or_default()))
                 }
                 Ok(_) => app.toast(&ctx, crate::i18n::tr("Exported the look as a LUT")),
-                Err(e) => app.toast_error(&ctx, e.clone()),
+                Err(e) => {
+                    app.command_failed(command, e.clone());
+                    app.toast_error(&ctx, e.clone());
+                }
             }
             return Some(r);
         }

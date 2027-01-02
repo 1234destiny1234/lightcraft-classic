@@ -45,8 +45,8 @@ impl Group {
             Group::Crop => "Crop",
             Group::Masks => "Masks",
             Group::Heal => "Heal",
-            Group::Dodge => "Dodge",
-            Group::Burn => "Burn",
+            Group::Dodge => lcc_brand::msgid("Dodge"),
+            Group::Burn => lcc_brand::msgid("Burn"),
         }
     }
 
@@ -214,6 +214,7 @@ pub(crate) fn open(app: &mut LccApp, g: Group) -> Result<(), String> {
     if g.is_tool() && !matches!(app.ui.view, crate::state::ViewMode::Detail | crate::state::ViewMode::Reference) {
         app.ui.view = crate::state::ViewMode::Detail;
     }
+    crate::panels::masking::drop_own_mask(app);
     match g {
         Group::Crop => app.ui.right = RightPanel::Crop,
         Group::Masks => app.ui.right = RightPanel::Masking,
@@ -224,10 +225,8 @@ pub(crate) fn open(app: &mut LccApp, g: Group) -> Result<(), String> {
             }
         }
         Group::Dodge | Group::Burn => {
-            app.ui.right = RightPanel::Masking;
-            let (name, exposure) = if g == Group::Dodge { ("Dodge", 0.35) } else { ("Burn", -0.35) };
-            app.run("mask.add", json!({"kind": "brush", "name": crate::i18n::tr(name).to_string()}))?;
-            app.run("mask.adjust", json!({"values": {"exposure": exposure}}))?;
+            let exposure = if g == Group::Dodge { 0.35 } else { -0.35 };
+            crate::panels::masking::arm_own_mask(app, g.label(), json!({"exposure": exposure}))?;
         }
         _ => {
             if app.ui.right.is_edit_tool() {
@@ -241,6 +240,7 @@ pub(crate) fn open(app: &mut LccApp, g: Group) -> Result<(), String> {
 }
 
 pub(crate) fn close(app: &mut LccApp) {
+    crate::panels::masking::drop_own_mask(app);
     app.ui.modern.more = None;
     if app.ui.modern.group.take().is_some_and(Group::is_tool) && app.ui.right.is_edit_tool() {
         app.ui.right = RightPanel::Edit;
@@ -318,7 +318,11 @@ pub(crate) fn dock(app: &mut LccApp, ui: &egui::Ui, area: Rect) -> Rect {
                         }
                     }
                     Slot::Switch => {
-                        let (icon, label) = if side { (Icon::PanelBottom, "Dock at Bottom") } else { (Icon::Sidebar, "Dock at Side") };
+                        let (icon, label) = if side {
+                            (Icon::PanelBottom, lcc_brand::msgid("Dock at Bottom"))
+                        } else {
+                            (Icon::Sidebar, lcc_brand::msgid("Dock at Side"))
+                        };
                         let short = if side { "Bottom" } else { "Side" };
                         let resp = segment(ui, item, "modern:dockSwitch", icon, short, false, false, !side);
                         let resp = resp.on_hover_text(crate::i18n::tr(label));

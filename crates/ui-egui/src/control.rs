@@ -204,6 +204,14 @@ pub fn inspect(app: &LccApp, ctx: &egui::Context) -> Value {
         "windowFocus": focus,
     });
     // (outside the macro: the object is at its recursion limit)
+    if let (Some(v), Some(host)) = (v.as_object_mut(), &app.services.window_modes) {
+        v.insert("hostWindow".into(), host.state());
+    }
+    if let (Some(v), Some(host)) = (v.as_object_mut(), &app.services.second_palette)
+        && app.ui.second_window
+    {
+        v.insert("hostSecondWindow".into(), host.state());
+    }
     if let Some(perf) = v.get_mut("perf").and_then(Value::as_object_mut) {
         perf.insert("thumbFirst".into(), serde_json::to_value(app.thumb_first.summary()).unwrap_or_default());
     }
@@ -795,7 +803,10 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
             };
             // `inline` returns the PNG in the reply: a client on another machine can't read `path`
             let inline = p.get("inline").and_then(Value::as_bool).unwrap_or(false);
-            match app.session.render_now(id, size, size) {
+            // a picture to be written must hold every spot of the photo; one only looked at need not
+            let written = p.get("written").and_then(Value::as_bool).unwrap_or_else(|| s("path").is_some());
+            let render = if written { app.session.render_to_write(id, size, size) } else { app.session.render_now(id, size, size) };
+            match render {
                 Ok(r) => match (s("path"), app.services.png.as_ref()) {
                     (Some(path), Some(png)) => {
                         let bytes = png(&r.image);
@@ -845,6 +856,7 @@ pub(crate) fn confirm_dialog(app: &mut LccApp) -> Result<Value, String> {
                 ))
                 || (r.is_ok() && crate::panels::dialogs::keeps_open(app, &d))
                 || (r.is_err() && crate::lightroom_destination::keeps_open_on_error(app, &d))
+                || (r.is_err() && crate::lightroom_review::keeps_open_on_error(app, &d))
                 || (r.is_err() && crate::panels::dialogs::keeps_open_on_error(&d))
             {
                 app.ui.dialog = Some(d);
@@ -878,7 +890,7 @@ pub(crate) fn confirm_dialog(app: &mut LccApp) -> Result<Value, String> {
 }
 
 /// Shown when an export has nowhere to go (no folder typed or chosen, and no home folder to default to).
-pub const NO_EXPORT_FOLDER: &str = "Choose an export folder first.";
+pub const NO_EXPORT_FOLDER: &str = lcc_brand::msgid("Choose an export folder first.");
 
 /// Default export folder: `~/Pictures/<app> Exports` (`%USERPROFILE%\Pictures\<app> Exports`
 /// on Windows, where `HOME` usually isn't set). Empty when no home folder is known.
@@ -921,7 +933,7 @@ pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         None => app.session.active().into_iter().collect(),
     };
     if ids.is_empty() {
-        return Err("no photo selected".into());
+        return Err(lcc_brand::msgid("no photo selected").into());
     }
     // An exact output file needs no folder. A folder given but left blank (the Export dialog's Folder
     // field cleared) is an error, like Lightroom refusing to export to an unspecified folder, rather
@@ -957,7 +969,7 @@ pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         None => {
             let last_dir =
                 app.session.last_export.as_ref().and_then(|l| l.get("dir")).and_then(Value::as_str).map(str::trim).filter(|d| !d.is_empty());
-            last_dir.map(str::to_string).unwrap_or_else(default_export_dir)
+            last_dir.map(str::to_string).unwrap_or_else(|| crate::computer::export_dir(app))
         }
     };
     let own_folders = opts.destination_mode == lcc_engine::export::DestinationMode::SameAsOriginal;
@@ -1011,7 +1023,8 @@ pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         if let Some(first) = failed.first()
             && let Some(ctx) = app.tasks.repaint.clone()
         {
-            let e = if failed.len() == 1 { first.to_string() } else { format!("{first} (and {} more)", failed.len() - 1) };
+            let first = crate::command_error::in_language(first);
+            let e = if failed.len() == 1 { first } else { crate::i18n::tr_format!("{first} (and {n} more)", first = first, n = failed.len() - 1) };
             app.toast_error(&ctx, e.clone());
         }
         let stopped = outcome.stopped.as_ref().map(BatchStop::name);

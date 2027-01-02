@@ -56,8 +56,9 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
 - **PhotoCraft** and **Other editor**: where each is, and the copy's file type, bit depth and colour space.
 - **The saved editors**: **Add Editor** makes a row; clicking it opens the form (name, application with the photo
   editors found on this machine or Browse…, launch options, and the file it hands over: format, bit level, colour
-  space, or the original with an XMP sidecar). Photo ▸ Edit In lists them all; the Edit In Presets dialog edits the
-  same list. See [Stacks](../../library/stacks/).
+  space, or the original with an XMP sidecar). Click **Save** to apply changes to the open row. **Cancel** or opening
+  another row discards unsaved changes. Photo ▸ Edit In lists them all; the Edit In Presets dialog edits the same list.
+  See [Stacks](../../library/stacks/).
 
 ## Import
 
@@ -165,7 +166,13 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
   The screen's own profile is that of the monitor showing most of the window: move the window to another monitor
   and the photos follow once the window rests there (Wayland doesn't say where a window is, so there it is the first
   display's). The Secondary
-  Display uses the main window's profile. A profile you choose stays whatever monitor the window is on.
+  Display uses the main window's profile. A profile you choose stays on every monitor (but see Windows below).
+  On Windows, while that monitor is in HDR or has **Automatically manage color for apps** on, Windows converts the
+  colours itself, so no monitor profile is applied: not the screen's own and not one you chose, which would correct
+  the colours a second time. **Profile** says **Managed by Windows (HDR)**, or for automatic colour management that the
+  display is treated as sRGB, and there is nothing to choose. A profile chosen earlier stays saved and is used again
+  as soon as the window is on a monitor in standard SDR. Windows' compatibility option **Use legacy display ICC color
+  management** is not supported: leave it off for ChromaForge.
   HDR screens: [Display and HDR](../../platforms/desktop/#display-and-hdr).
 
 ## Interface
@@ -180,7 +187,7 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
   installs) makes the first click, a context-click (right-click) included, just bring the window to the front, as
   Lightroom Classic does on the Mac. **Bring to front and click** also acts on what is under the pointer, and a
   context-click then opens its menu at once. A choice you made earlier is kept. Applies at once; agents use
-  `app.backgroundClicks`. Windows and Linux always pass the click on, so the setting isn't shown there.
+  `app.backgroundClicks`. The Secondary Display takes every click whatever you choose here. Windows and Linux always pass the click on, so the setting isn't shown there.
 
 ### Filmstrip, grid, keywords and presets
 - Filmstrip file names and badges; when the grid shows ratings and flags; **Double-click opens the photo in Develop**;

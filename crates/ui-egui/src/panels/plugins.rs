@@ -288,7 +288,36 @@ pub(crate) fn show_for_test(ctx: &egui::Context, which: &str) {
             };
             State { dialog: Some(d), ..State::default() }
         }
-        _ => State { open: true, update_ask: Some(UpdateAsk { id: "p".into(), name: "P".into(), requests: Vec::new() }), ..State::default() },
+        // an install that asks for every permission
+        "approveAll" => {
+            let permissions = json!({"catalog": true, "metadataWrite": true, "libraryAdd": true, "libraryRemove": true, "libraryImport": true,
+                "pixels": true, "crop": true, "virtualCopy": true, "secrets": true, "print": true, "network": ["example.org", "example.net"],
+                "sftp": ["files.example.org"], "fs": [{"path": "~/Pictures", "write": true}, {"path": "~/Documents"}],
+                "programs": [{"id": "a", "name": "Converter", "hooks": true}, {"id": "b", "name": "Uploader"}]});
+            let manifest = json!({"id": "p", "name": "P", "version": "2.0.0", "permissions": permissions});
+            State { pending: Some(Pending { path: "p.wasm".into(), info: json!({"manifest": manifest, "signature": "none"}) }), ..State::default() }
+        }
+        // a plug-in's own window with two fields of every kind
+        "dialogFields" => {
+            let fields = ["number", "bool", "choice", "text"]
+                .iter()
+                .flat_map(|kind| [1, 2].map(|n| json!({"key": format!("{kind}{n}"), "label": kind, "type": kind, "options": ["a", "b"]})))
+                .collect();
+            let d = Dialog {
+                plugin: "p".into(),
+                command: "c".into(),
+                label: "C".into(),
+                keeps: crate::window_memory::Keeps::UntilQuit,
+                fields,
+                values: json!({}),
+                error: None,
+            };
+            State { dialog: Some(d), ..State::default() }
+        }
+        _ => {
+            let requests = if which == "updateAll" { vec!["Connect to example.org".into(), "Connect to example.net".into()] } else { Vec::new() };
+            State { open: true, update_ask: Some(UpdateAsk { id: "p".into(), name: "P".into(), requests }), ..State::default() }
+        }
     };
     set_state(ctx, s);
 }
@@ -1085,6 +1114,7 @@ pub fn metadata_section(app: &mut LccApp, ui: &mut egui::Ui, photo: u64, photos:
             if let Some(new) = metadata_field_ui(ui, &plugin, photo, &f, mixed) {
                 let ids: Vec<u64> = if ids.is_empty() { vec![photo] } else { ids.to_vec() };
                 if let Err(e) = app.session.execute("plugin.setField", &json!({"plugin": plugin, "field": key, "value": new, "ids": ids})) {
+                    app.command_failed("plugin.setField", e.to_string());
                     app.toast_error(ui.ctx(), e.to_string());
                 }
             }
@@ -1104,7 +1134,7 @@ fn metadata_field_ui(ui: &mut egui::Ui, plugin: &str, photo: u64, f: &Value, mix
         ui.label(label);
         if read_only {
             let text = match value {
-                _ if mixed => super::metadata::MIXED.to_string(),
+                _ if mixed => super::metadata::mixed_text().to_string(),
                 Value::Null => crate::i18n::tr("None").to_string(),
                 Value::Bool(b) => crate::i18n::tr(if *b { "On" } else { "Off" }).to_string(),
                 Value::String(s) => s.clone(),
@@ -1118,7 +1148,7 @@ fn metadata_field_ui(ui: &mut egui::Ui, plugin: &str, photo: u64, f: &Value, mix
                 let (min, max) = (f["min"].as_f64().unwrap_or(0.0), f["max"].as_f64().unwrap_or(1.0));
                 let mut x = value.as_f64().unwrap_or(min);
                 if mixed {
-                    ui.weak(super::metadata::MIXED);
+                    ui.weak(super::metadata::mixed_text());
                 }
                 let r = ui.add(egui::DragValue::new(&mut x).range(min..=max));
                 crate::access::label(&r, label);
@@ -1142,7 +1172,7 @@ fn metadata_field_ui(ui: &mut egui::Ui, plugin: &str, photo: u64, f: &Value, mix
             Some("choice") => {
                 let cur = value.as_str().unwrap_or("").to_string();
                 let shown = if mixed {
-                    super::metadata::MIXED
+                    super::metadata::mixed_text()
                 } else if cur.is_empty() {
                     crate::i18n::tr("None")
                 } else {
@@ -1166,7 +1196,7 @@ fn metadata_field_ui(ui: &mut egui::Ui, plugin: &str, photo: u64, f: &Value, mix
                 let mut text: String = ui.data(|d| d.get_temp(temp)).unwrap_or_else(|| shown.clone());
                 let widget = format!("pluginField:{plugin}:{key}");
                 let field = crate::text_field::TextField::singleline(&widget, &mut text);
-                let field = if mixed { field.hint(super::metadata::MIXED) } else { field };
+                let field = if mixed { field.hint(super::metadata::mixed_text()) } else { field };
                 let r = field.width(ui.available_width()).show(ui);
                 crate::access::label(&r.response, label);
                 if r.editing {
@@ -1372,7 +1402,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 ui.separator();
                 let footer_top = ui.cursor().top();
                 ui.weak(tr("Supports {app} plug-ins and PhotoCraft pixel filters (.wasm)."));
-                let dir = if app.example_machine { Some(crate::example_machine::PLUGINS_DIR) } else { list.field("dir").as_str() };
+                let dir = app.example_machine.as_ref().map(|m| m.plugins_dir.as_str()).or_else(|| list.field("dir").as_str());
                 if let Some(dir) = dir {
                     // button first, on the right: a long folder is shortened (whole on hover), never wider than window
                     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1726,6 +1756,22 @@ fn toast_result(app: &mut LccApp, ctx: &egui::Context, v: &Value) {
     app.toast(ctx, v.get("message").and_then(Value::as_str).map_or_else(|| v.to_string(), str::to_string));
 }
 
+/// What the install dialog makes of who signed the file (`plugin.inspectFile`'s `matchesPin`,
+/// `pinned` and `signature`): whether it warns of another signer, and what a click on Install says
+/// yes to (`acceptSigner`, `acceptUnsigned`, or nothing: signed as the installed version is).
+fn signer_yes(matches_pin: &Value, pinned: &Value, signature: &str) -> (bool, Option<&'static str>) {
+    if matches_pin != false {
+        return (false, None);
+    }
+    if signature != "valid" {
+        return (true, Some("acceptUnsigned"));
+    }
+    // a signed file over an unsigned plug-in: the click is the yes to the signer the dialog names,
+    // with no warning (a command has to say it; the user's own pick was never asked)
+    let was_unsigned = pinned.field("signer").is_null() && pinned.field("readable") != false;
+    (!was_unsigned, Some("acceptSigner"))
+}
+
 /// The install dialog: each permission the plug-in may ask for, for information; new ones marked.
 fn approval_ui(ctx: &egui::Context, text_focus: bool, s: &mut State, installs: &Installs, actions: &mut Vec<(&'static str, Value)>) {
     let Some(pending) = s.pending.take() else { return };
@@ -1748,7 +1794,7 @@ fn approval_ui(ctx: &egui::Context, text_focus: bool, s: &mut State, installs: &
     let blocked = !missing.is_empty() || version_error.is_some() || conflict.is_some() || invalid.is_some();
     let downgrade = pending.info.field("downgrade").as_bool() == Some(true);
     // another signer than the pinned one, or none: installing is the user's yes to it
-    let signer_changed = pending.info.field("matchesPin") == false;
+    let (signer_changed, yes) = signer_yes(pending.info.field("matchesPin"), &pinned, &signature);
     let window_id = key().with("approve");
     let mut keep = !crate::dialog_frame::esc_closes_in(false, text_focus, ctx, window_id);
     let shown = egui::Window::new(tr("Install Plug-in"))
@@ -1847,7 +1893,12 @@ fn approval_ui(ctx: &egui::Context, text_focus: bool, s: &mut State, installs: &
                     match crate::dialog_look::foot_keys(ui, &[("Cancel", "button:pluginInstallCancel", true), (label, "button:pluginInstall", !blocked)]) {
                         Some(0) => keep = false,
                         Some(_) => {
-                            actions.push(("plugins.userInstall", json!({"path": pending.path, "allowDowngrade": downgrade})));
+                            let mut install = json!({"path": pending.path, "allowDowngrade": downgrade});
+                            // (a changed signer is not said yes to by this footer's plain Install)
+                            if !signer_changed && yes == Some("acceptSigner") {
+                                *install.field_mut("acceptSigner") = json!(signer_key);
+                            }
+                            actions.push(("plugins.userInstall", install));
                             keep = false;
                         }
                         None => {}
@@ -1866,10 +1917,10 @@ fn approval_ui(ctx: &egui::Context, text_focus: bool, s: &mut State, installs: &
                     if !blocked && Button::new(label).kind(Kind::Primary).widget("button:pluginInstall").show(ui).clicked() {
                         let mut install = json!({"path": pending.path, "allowDowngrade": downgrade});
                         // the click is the user's yes to the signer the dialog named
-                        if signer_changed && signature == "valid" {
-                            *install.field_mut("acceptSigner") = json!(signer_key);
-                        } else if signer_changed {
-                            *install.field_mut("acceptUnsigned") = json!(true);
+                        match yes {
+                            Some("acceptSigner") => *install.field_mut("acceptSigner") = json!(signer_key),
+                            Some(_) => *install.field_mut("acceptUnsigned") = json!(true),
+                            None => {}
                         }
                         actions.push(("plugins.userInstall", install));
                         keep = false;
@@ -3387,6 +3438,24 @@ fn field_ui(ui: &mut egui::Ui, scope: &str, f: &Value, values: &mut Value) -> Ed
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A signed file over an unsigned plug-in is not a match for a command: the dialog's Install
+    /// says yes to its signer (without the changed-signer warning), so a click through the control
+    /// channel installs it too.
+    #[test]
+    fn the_install_click_says_yes_to_the_signer_it_names() {
+        let (no, yes) = (json!(false), json!(true));
+        let unsigned = json!({"signer": null, "readable": true});
+        let keyed = json!({"signer": "ab12", "readable": true});
+        let unreadable = json!({"signer": null, "readable": false});
+        assert_eq!(signer_yes(&no, &unsigned, "valid"), (false, Some("acceptSigner")));
+        assert_eq!(signer_yes(&no, &keyed, "valid"), (true, Some("acceptSigner")));
+        assert_eq!(signer_yes(&no, &unreadable, "valid"), (true, Some("acceptSigner")));
+        assert_eq!(signer_yes(&no, &keyed, "none"), (true, Some("acceptUnsigned")));
+        assert_eq!(signer_yes(&no, &unreadable, "none"), (true, Some("acceptUnsigned")));
+        assert_eq!(signer_yes(&yes, &keyed, "valid"), (false, None));
+        assert_eq!(signer_yes(&Value::Null, &Value::Null, "valid"), (false, None), "not installed");
+    }
 
     /// A plug-in that wasn't given everything is said, after an export and after a command, with whatever else
     /// there was to say.

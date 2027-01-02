@@ -205,6 +205,7 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
     };
     let opts = crate::import::ImportOptions {
         on_deleted,
+        restore: strs(p, "restore").into_iter().collect(),
         mode,
         preset,
         presets,
@@ -1843,11 +1844,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 if on != s.hold_view {
                     let was = s.hold_view;
                     s.hold_view = on;
-                    if let Err(e) = s.save_prefs() {
-                        // not kept: not changed either, so asking again does what was asked
-                        s.hold_view = was;
-                        return Err(e);
-                    }
+                    // not kept: not changed either, so asking again does what was asked
+                    super::save_prefs_or_restore(s, |s| &mut s.hold_view, was)?;
                     s.refresh_view();
                 }
                 Ok(json!({"hold": s.hold_view}))
@@ -2502,6 +2500,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 if ids.is_empty() {
                     return Ok(json!({"deleted": 0}));
                 }
+                s.record_embedded_write_of(|id| ids.contains(&id))?;
                 let op = s.catalog.delete_photos_permanently_ops(&ids);
                 s.commit("Empty Recently Deleted", op)?;
                 s.selection = Selection::default();
@@ -2520,6 +2519,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let t = not_browsed(s, s.targets(p)?, "photo.deletePermanently")?;
                 // before the inverse ops are taken, so undo brings the photo back with its edit
                 s.end_interaction()?;
+                s.record_embedded_write_of(|id| t.contains(&id))?;
                 let op = s.catalog.delete_photos_permanently_ops(&t);
                 s.commit("Delete Permanently", op)?;
                 select_after_deletion(s, &before);
@@ -2539,6 +2539,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let t = not_browsed(s, s.targets(p)?, "photo.removeFromCatalog")?;
                 let held = crate::source_rules::holders(s, &t);
                 s.end_interaction()?;
+                s.record_embedded_write_of(|id| t.contains(&id))?;
                 let op = s.catalog.delete_photos_permanently_ops(&t);
                 s.commit("Remove from Catalog", op)?;
                 select_after_deletion(s, &before);
@@ -2672,6 +2673,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             order: None,
                             creation: None,
                             photo_order: Vec::new(),
+                            label: None,
                         },
                     },
                 )?;
@@ -2830,6 +2832,33 @@ pub fn specs() -> Vec<CommandSpec> {
             s.commit("Rename Collection", Op::RenameAlbum { id, name })?;
             ok()
         }),
+        cmd!(
+            "album.label",
+            "Set Collection Color Label",
+            [],
+            None,
+            "{id, label: red|yellow|green|blue|purple|none}: give a collection, smart collection or collection set a colour label, or take it off; one undo step → {id, label}",
+            always,
+            |s, p| {
+                const C: &str = "album.label";
+                let id = album_param(p, "id", C)?;
+                let label = match str_param(p, "label").ok_or_else(|| bad(C, "missing `label` (red|yellow|green|blue|purple|none)"))? {
+                    "none" => None,
+                    x => Some(ColorLabel::parse(x).ok_or_else(|| bad(C, format!("unknown label {x:?}")))?),
+                };
+                let a = s.catalog.album(id).ok_or_else(|| bad(C, format!("no collection {}", id.0)))?;
+                if a.quick {
+                    return Err(bad(C, "the Quick Collection can't have a label"));
+                }
+                if a.label != label {
+                    s.commit(
+                        if label.is_some() { "Set Collection Color Label" } else { "Remove Collection Color Label" },
+                        Op::SetAlbumLabel { id, label },
+                    )?;
+                }
+                Ok(json!({"id": id.0, "label": label}))
+            }
+        ),
         cmd!(
             "album.delete",
             "Delete Collection",
@@ -3460,7 +3489,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Lightroom Catalog",
             [],
             None,
-            "{path: .lrcat, updateExisting?: false, onInterrupted?: ask | continue | startOver, onRejected?: stop | skip, skipRecord?: {phase: masters | copies | albums | stacks, sourceId}, confirmImport?, confirmDiscard?, confirmSourceChanged?, confirmNotLive?, readOriginalsLater?} → {import: id, source, status: complete, added, updated, unchanged, skipped, albums, albumFolders, smartAlbums, stacks, firstPhoto, missingCount, originalsToRead, warnings, settingsWarnings, exceptionsFile?, exceptions, thisRun}: import paths, ratings, flags, metadata, keywords, collections, stacks, virtual copies, history, snapshots & mapped edits; the source catalog is read-only and no sidecar is written. With updateExisting off, a photo already in the library keeps what it has (edits, rating, flag, label, keywords, caption and the rest of its description) and the catalog fills in only what is empty; true replaces it. The photos come from the catalog alone: originalsToRead says how many originals are still to be read, with library.readOriginals. It is saved as it goes and is not an undo step. One that stops (cancelled, a full drive, a record the library refuses) is an error of the kind importStopped with the result so far in errorData; what it brought in stays, and until it is continued (onInterrupted: continue), taken back (library.startOverImport) or forgotten (library.forgetImport) no other can begin. onInterrupted=startOver takes back an unfinished import of the same catalog, then begins again. onRejected=skip leaves out records the library refuses; skipRecord leaves out the one errorData.rejected names. It asks (needsConfirmation, errorData.question) when an import is unfinished, the catalog has changed since (confirmSourceChanged), one is to be taken back (confirmDiscard), updateExisting is on or the drive looks too small (confirmImport), or the library can't be locked (confirmNotLive). A Capture One catalog is imported in one step instead ({path, updateExisting?, readOriginalsLater?: false}), with a report of its own: {photos, imported, collections, missing, mapping, …}",
+            "{path: .lrcat, updateExisting?: false, onInterrupted?: ask | continue | startOver, onRejected?: stop | skip, skipRecord?: {phase: masters | copies | albums | stacks, sourceId}, confirmImport?, confirmDiscard?, confirmSourceChanged?, confirmNotLive?, readOriginalsLater?, reviewLabels?: false, labelColors?: {name: red | yellow | green | blue | purple | null}, saveLabelSet?: name, replaceLabelSet?: false, useLabelNames?, labelNames?: {red: name, …}} → {import: id, source, status: complete, added, updated, unchanged, skipped, albums, albumFolders, smartAlbums, stacks, firstPhoto, missingCount, originalsToRead, warnings, settingsWarnings, labelNames?: [{label, name}], labelSet?, exceptionsFile?, exceptions, thisRun}: import paths, ratings, flags, metadata, keywords, collections, stacks, virtual copies, history, snapshots & mapped edits; the source catalog is read-only and no sidecar is written. With updateExisting off, a photo already in the library keeps what it has (edits, rating, flag, label, keywords, caption and the rest of its description) and the catalog fills in only what is empty; true replaces it. A library in a folder that has no photos and no label names of its own takes on the names of colour labels the catalog uses (German: Rot, Gelb…), which labelNames in the result lists. A colour label comes by its name, and one whose name means no colour here is left out: reviewLabels asks about those names first (question: labels, with the names, the photos that have each and the colour it would get), and labelColors gives a name its colour (null: no label), names that are recognised included. saveLabelSet saves the names as a label set (a set of that name is replaced only with replaceLabelSet), useLabelNames gives them to this library or keeps its own, and labelNames picks the one to keep for a colour that several stand for (else the most used). An import that is continued keeps the colours it began with. The photos come from the catalog alone: originalsToRead says how many originals are still to be read, with library.readOriginals. It is saved as it goes and is not an undo step. One that stops (cancelled, a full drive, a record the library refuses) is an error of the kind importStopped with the result so far in errorData; what it brought in stays, and until it is continued (onInterrupted: continue), taken back (library.startOverImport) or forgotten (library.forgetImport) no other can begin. onInterrupted=startOver takes back an unfinished import of the same catalog, then begins again. onRejected=skip leaves out records the library refuses; skipRecord leaves out the one errorData.rejected names. It asks (needsConfirmation, errorData.question) when an import is unfinished, the catalog has changed since (confirmSourceChanged), one is to be taken back (confirmDiscard), updateExisting is on or the drive looks too small (confirmImport), or the library can't be locked (confirmNotLive). A Capture One catalog is imported in one step instead ({path, updateExisting?}), which reads its originals as it goes, with a report of its own: {photos, imported, collections, missing, mapping, …}",
             always,
             |s, p| crate::lightroom_import::import(s, p)
         ),
@@ -3469,7 +3498,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Take Back Unfinished Import",
             [],
             None,
-            "{import: id, confirmDiscard?, confirmNotLive?} → {import, source, status: complete, thisRun, result}: take an unfinished catalog import back out of the library: the photos, albums and stacks it added are removed, the photos it updated go back to what they were unless they have changed since. Asks first (needsConfirmation, question discard) with what it would remove; goes on with one that was interrupted without asking again. The ids are in the question that a new import asks",
+            "{import: id, confirmDiscard?, confirmNotLive?} → {import, source, status: complete, thisRun, result}: take an unfinished catalog import back out of the library: the photos, albums and stacks it added are removed, the photos it updated, and the labels of folders and collections and the names of labels it set, go back to what they were unless they have changed since. Asks first (needsConfirmation, question discard) with what it would remove; goes on with one that was interrupted without asking again. The ids are in the question that a new import asks",
             always,
             |s, p| crate::lightroom_import::start_over(s, p)
         ),
@@ -3510,7 +3539,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Photos",
             ["File"],
             Some("Cmd+Shift+I"),
-            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source, only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, subfolder?: one folder name made inside the destination, the organize folders inside it (Lightroom Classic's Into Subfolder; plain text made a safe folder name; no `/`), organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`); dated by capture time, else the import time, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {caption} {headline} {category} {keywords} {copyright} {job_title} {location} {city} {state} {country} {serial} {alt_text} {extended_description} {description_writer} {shutter} {aperture} {focal} {ext}; photo.renameTokens explains each; blank = keep names), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, presetProfile?: bool (a preset's camera profile replaces the raw's; default false: each raw keeps its body's camera profile through the presets), presets?: [presetId] (a stack applied in order after `preset`, one History step each; a browsed photo joining the library gets the presets, keywords and metadata preset too, on top of its own culling and edits, and copied or moved its record follows its file), recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has (a duplicate, one restored from Recently Deleted, one joined from a browsed folder) is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], cameraProfile?: auto (default: each body's own camera profile, else the camera's default) | {all: camera profile id} (every raw of that profile's camera) | {perBody: {body (as profiles.bodies lists it): camera profile id}}, for this import only; a raw whose XMP sidecar sets develop settings keeps its own, onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits, relinked to the file when its own is gone (a file with the same content as a trashed photo whose own file, outside the library's folder, is still there is a photo of its own and imported as new); skip = leave it there and say so, fresh = delete the trashed record and import the file as new), importDuplicates?: bool (false by default = Lightroom's Don't Import Suspected Duplicates: a file whose content the library already has is skipped; true imports it as a new photo; a path already in the library, or a photo in Recently Deleted, is still handled as above), companions?: bool (treat JPEGs next to raw files as companions of the raw, issue #1692: a JPEG with a raw's name beside it is not a photo of its own but the raw's (one thumbnail, one face scan, one set of metadata), and travels with it through copy / move and rename; a raw the library already has is pointed at the JPEG; default = the library's setting, catalog.settings' rawJpegCompanions, on like Lightroom Classic's; a file with a browsed record always joins as its own photo)} → {imported, renameNext? (with rename: the number the next file would get, one above the highest given out), duplicates: [{path, existing, reason, existingDeleted?}], companions?: [{path, raw?}] (JPEGs taken as their raw's companions), restored?: [photoId], failed, skipped: {unreadable, unsupported} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), album?}",
+            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source, only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, subfolder?: one folder name made inside the destination, the organize folders inside it (Lightroom Classic's Into Subfolder; plain text made a safe folder name; no `/`), organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`); dated by capture time, else the import time, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {caption} {headline} {category} {keywords} {copyright} {job_title} {location} {city} {state} {country} {serial} {alt_text} {extended_description} {description_writer} {shutter} {aperture} {focal} {ext}; photo.renameTokens explains each; blank = keep names), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, presetProfile?: bool (a preset's camera profile replaces the raw's; default false: each raw keeps its body's camera profile through the presets), presets?: [presetId] (a stack applied in order after `preset`, one History step each; a browsed photo joining the library gets the presets, keywords and metadata preset too, on top of its own culling and edits, and copied or moved its record follows its file), recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has (a duplicate, one restored from Recently Deleted, one joined from a browsed folder) is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], cameraProfile?: auto (default: each body's own camera profile, else the camera's default) | {all: camera profile id} (every raw of that profile's camera) | {perBody: {body (as profiles.bodies lists it): camera profile id}}, for this import only; a raw whose XMP sidecar sets develop settings keeps its own, onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits, relinked to the file when its own is gone (a file with the same content as a trashed photo whose own file, outside the library's folder, is still there is a photo of its own and imported as new); skip = leave it there and say so, fresh = delete the trashed record and import the file as new), restore?: [path] (with onDeleted: skip: of these files the trashed photo is restored all the same), importDuplicates?: bool (false by default = Lightroom's Don't Import Suspected Duplicates: a file whose content the library already has is skipped; true imports it as a new photo; a path already in the library, or a photo in Recently Deleted, is still handled as above), companions?: bool (treat JPEGs next to raw files as companions of the raw, issue #1692: a JPEG with a raw's name beside it is not a photo of its own but the raw's (one thumbnail, one face scan, one set of metadata), and travels with it through copy / move and rename; a raw the library already has is pointed at the JPEG; default = the library's setting, catalog.settings' rawJpegCompanions, on like Lightroom Classic's; a file with a browsed record always joins as its own photo)} → {imported, renameNext? (with rename: the number the next file would get, one above the highest given out), duplicates: [{path, existing, reason, existingDeleted?}], companions?: [{path, raw?}] (JPEGs taken as their raw's companions), restored?: [photoId], failed, skipped: {unreadable, unsupported} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), album?}",
             always,
             |s, p| {
                 let req = import_params(s, p)?;
@@ -4189,6 +4218,7 @@ fn copy_album(
             order: if depth == 0 { None } else { src.order },
             creation: None,
             photo_order,
+            label: src.label,
         },
     });
     if src.folder {

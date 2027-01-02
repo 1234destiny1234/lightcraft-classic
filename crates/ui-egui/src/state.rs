@@ -1479,8 +1479,8 @@ impl SpaceZoom {
     /// The menu's words.
     pub fn label(self) -> &'static str {
         match self {
-            SpaceZoom::FocusPoint => "Camera Focus Point, Else the Eyes",
-            SpaceZoom::Eye => "Main Subject's Eyes, Else the Focus Point",
+            SpaceZoom::FocusPoint => lcc_brand::msgid("Camera Focus Point, Else the Eyes"),
+            SpaceZoom::Eye => lcc_brand::msgid("Main Subject's Eyes, Else the Focus Point"),
         }
     }
 }
@@ -1574,16 +1574,17 @@ pub use crate::toast::{Toast, ToastKind};
 /// A command's refusal as a person reads it: the engine's prefix ("invalid parameters for `spot.update`: ",
 /// "command `x` is not available right now: ") names a command, which means nothing to the user, so only the reason is shown.
 pub fn plain_toast_text(text: String) -> String {
-    for (head, tail) in [("invalid parameters for `", "`: "), ("command `", "` is not available right now: ")] {
-        if let Some(rest) = text.strip_prefix(head)
-            && let Some((_, reason)) = rest.split_once(tail)
-            && !reason.trim().is_empty()
-        {
-            let mut chars = reason.trim().chars();
-            return chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
-        }
-    }
-    text
+    let Some(reason) = refusal_reason(&text) else { return text };
+    let mut chars = reason.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// The reason in a refusal that names a command, as the engine wrote it; `None` for any other text.
+pub(crate) fn refusal_reason(text: &str) -> Option<&str> {
+    [("invalid parameters for `", "`: "), ("command `", "` is not available right now: ")].into_iter().find_map(|(head, tail)| {
+        let (_, reason) = text.strip_prefix(head)?.split_once(tail)?;
+        Some(reason.trim()).filter(|reason| !reason.is_empty())
+    })
 }
 
 /// A toast with a button (Undo…): its text, the button's label, the command the button runs and
@@ -2344,6 +2345,9 @@ pub struct UiState {
     pub fullscreen: bool,
     /// Window ▸ Show Secondary Display.
     pub second_window: bool,
+    /// The Secondary Display fills its display (macOS; kept, and without effect, elsewhere). In files it is its record's
+    /// screen mode ([`crate::window_config`]).
+    pub second_full_screen: bool,
     /// The Classic module on screen, the one before it (⌘⌥↑), and every other module's saved
     /// panel layout (see [`crate::module`]).
     pub module: crate::module::ModuleId,
@@ -2692,6 +2696,8 @@ pub enum Dialog {
         /// What the answer is added to, to run again. Empty: the question is of a library that was opened.
         command: String,
         params: serde_json::Value,
+        /// What has been chosen about the names of colour labels, when that is the question.
+        review: Option<Box<crate::lightroom_review::Review>>,
     },
     /// A catalog import that began and stopped, with the ways to go on.
     LightroomStopped {
@@ -3153,6 +3159,9 @@ pub enum Dialog {
         dont_ask: bool,
         /// `Session::library_generation` when the window opened.
         generation: u64,
+        /// What the command said about the names of colour labels.
+        #[serde(default)]
+        labels: serde_json::Map<String, serde_json::Value>,
     },
     /// Save the selected mask's sliders as a mask effect preset: which sliders (`FIELDS` names,
     /// the colour as `color_sat`), whether it carries Amount and the brush settings.
@@ -3620,6 +3629,7 @@ impl Default for UiState {
             slides: Default::default(),
             web: Default::default(),
             second_window: false,
+            second_full_screen: false,
             module: Default::default(),
             previous_module: None,
             layouts: Default::default(),

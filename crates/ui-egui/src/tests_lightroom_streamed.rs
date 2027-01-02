@@ -17,7 +17,7 @@ use crate::{LccApp, Services};
 
 #[path = "../../engine/src/lightroom_fixture.rs"]
 #[allow(dead_code)]
-mod fixture;
+pub(crate) mod fixture;
 
 const T: Duration = Duration::from_secs(60);
 
@@ -595,6 +595,8 @@ fn a_command_that_waits_gets_the_question_and_the_end() {
 /// Another catalog can't be opened under an import, and the questions and results of one go with its catalog.
 #[test]
 fn a_switch_of_catalogs_waits_for_the_import_and_takes_its_dialogs_along() {
+    // (it waits for the reading of source colours, which gives way to any picture on screen in the process)
+    lcc_engine::sched::dont_wait_for_other_screens();
     let mut l = lib("switch");
     let lr = fixture::catalog(&l.root, "a", 8);
     let (first, second) = (l.root.join("lib"), l.root.join("second"));
@@ -809,4 +811,88 @@ fn originals_read_for_a_library_that_was_opened_again_are_dropped() {
     l.h.app.session.open_library(l.root.join("lib"), false).unwrap();
     assert!(crate::tasks::wait(&mut l.h.app, &egui::Context::default(), T));
     assert_eq!(hash(&l.h, id), None, "the same id and path, and still not this reading's to fill");
+}
+
+// ---- a worker or the process that dies
+
+/// A panic on the thread that reads the catalog ends the task with that told, and nothing of the library changed.
+#[test]
+fn a_panic_while_the_catalog_is_read_is_told_and_changes_nothing() {
+    let mut l = lib("panic-read");
+    let lr = fixture::catalog(&l.root, "a", 4);
+    crate::lightroom_streamed::PANIC_NEXT_WORKER.set(true);
+    import(&mut l.h, &lr, json!({}));
+    ends(&mut l.h);
+    let e = l.h.app.lightroom_error.as_ref().expect("an error").message.clone();
+    assert!(e.contains("reading a Lightroom catalog failed unexpectedly"), "{e}");
+    assert_eq!((photos(&l.h), unfinished(&l.h)), (0, 0));
+    assert!(row(&l.h).is_none());
+    l.h.app.ui.dialog = None;
+    import(&mut l.h, &lr, json!({}));
+    ends(&mut l.h);
+    assert_eq!((photos(&l.h), unfinished(&l.h)), (4, 0), "{:?}", l.h.app.lightroom_last);
+}
+
+/// A panic on the thread that counts what a taking back would do ends the task and its dialog, and takes nothing back.
+#[test]
+fn a_panic_while_counting_is_told_and_takes_nothing_back() {
+    let mut l = lib("panic-count");
+    let lr = half(&mut l, "a", 6);
+    l.h.app.ui.dialog = None;
+    crate::lightroom_streamed::PANIC_NEXT_WORKER.set(true);
+    import(&mut l.h, &lr, json!({"onInterrupted": "startOver"}));
+    ends(&mut l.h);
+    let e = l.h.app.lightroom_error.as_ref().expect("an error").message.clone();
+    assert!(e.contains("counting what an import did failed unexpectedly"), "{e}");
+    assert!(!matches!(l.h.app.ui.dialog, Some(Dialog::LightroomQuestion { .. })), "{:?}", l.h.app.ui.dialog);
+    assert_eq!((photos(&l.h), unfinished(&l.h)), (3, 1));
+    // it can be asked again
+    l.h.app.ui.dialog = None;
+    import(&mut l.h, &lr, json!({"onInterrupted": "startOver"}));
+    let ImportQuestion::Discard { counts, .. } = question(&mut l.h) else { panic!("another question") };
+    assert_eq!(counts.photos_to_remove, 2);
+}
+
+const KILLED_CHILD: &str = "tests_lightroom_streamed::child_that_ends_while_applying_originals";
+
+/// The process ends while the window applies originals it has read, just before and just after they are written: the
+/// library opens again, and the originals are read.
+#[test]
+fn originals_survive_the_process_ending_while_they_are_applied() {
+    for point in ["originals.apply", "originals.applied"] {
+        let mut l = lib(point);
+        unread(&mut l);
+        let Lib { root, h } = l;
+        drop(h);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", KILLED_CHILD, "--ignored", "--test-threads=1"])
+            .env("ORIGINALS_KILL_DIR", &*root)
+            .env("ORIGINALS_KILL_POINT", point)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        // (101 is a failed test: the child got past the point)
+        assert!(!status.success() && status.code() != Some(101), "{point}: {status}");
+        let mut h = window(&root);
+        let id = h.app.session.catalog.photos().find(|p| p.file_name == "1.ARW").unwrap().id;
+        crate::read_originals::wake(&mut h.app);
+        assert!(h.step_until(T, |h| hash(h, id).is_some()), "{point}");
+        assert_eq!((photos(&h), unfinished(&h)), (3, 0), "{point}");
+    }
+}
+
+#[test]
+#[ignore = "the child of originals_survive_the_process_ending_while_they_are_applied"]
+fn child_that_ends_while_applying_originals() {
+    let var = |name| std::env::var(name).ok();
+    let (Some(root), Some(point)) = (var("ORIGINALS_KILL_DIR"), var("ORIGINALS_KILL_POINT")) else {
+        return;
+    };
+    // (the window applies what it read on this thread)
+    fault::arm_point(&point, 0, Action::Abort);
+    let mut h = window(Path::new(&root));
+    crate::read_originals::wake(&mut h.app);
+    h.step_until(T, |_| false);
+    panic!("the process was to end at {point}");
 }

@@ -299,7 +299,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, query: &mut String, confirm: &m
             }
             Row::Confirm(g) => {
                 let ids: Vec<String> = members(app, g).map(|p| p.id.clone()).collect();
-                let others: Vec<String> = all_groups.iter().filter(|o| *o != g && !o.starts_with(&format!("{g}/"))).cloned().collect();
+                let others: Vec<String> = all_groups.iter().filter(|o| !crate::preset_order::in_subtree(o, g)).cloned().collect();
                 match confirm_group_delete(ui, &t, g, ids.len(), &others, &mut st.move_to) {
                     Some(Some(to)) => {
                         actions.extend(ids.iter().map(|id| ("preset.move", json!({"id": id, "group": to}))));
@@ -649,7 +649,7 @@ fn preset_row(
         info.push(tr("Hidden").to_string());
     }
     table::info_in(ui, t, rr.info, &info.join(" · "));
-    let tip = if row.at_import { "Take out of At Import" } else { "At Import: shown first when importing" };
+    let tip = if row.at_import { lcc_brand::msgid("Take out of At Import") } else { lcc_brand::msgid("At Import: shown first when importing") };
     if rr
         .in_col(ui, Col::ForImport, |ui| icon_button(ui, &format!("presetsManagerAtImport:{id}"), Icon::Check, sz, row.at_import, true, tip))
         .clicked()

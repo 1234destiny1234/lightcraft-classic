@@ -24,6 +24,8 @@ pub mod legacy;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod library;
 pub mod library_files;
+mod lightroom_labels;
+pub use lightroom_labels::{is_lightroom_label_name, label_key, names_to_adopt};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lineage;
 pub mod local;
@@ -255,6 +257,11 @@ pub enum Op {
         id: AlbumId,
         order: Option<u32>,
     },
+    /// Colour label (`None` takes it off). Format v37.
+    SetAlbumLabel {
+        id: AlbumId,
+        label: Option<ColorLabel>,
+    },
     SetAlbumPhotos {
         id: AlbumId,
         photos: Vec<PhotoId>,
@@ -468,13 +475,25 @@ pub enum Op {
 pub struct LabelNames(BTreeMap<ColorLabel, String>);
 
 impl LabelNames {
+    /// The catalog's own names; a colour without one keeps its English name.
+    pub fn new(names: impl IntoIterator<Item = (ColorLabel, String)>) -> LabelNames {
+        LabelNames(names.into_iter().collect())
+    }
+    /// The own name of a colour: [`Catalog::custom_label_name`].
+    pub fn custom(&self, l: ColorLabel) -> Option<&str> {
+        self.0.get(&l).map(String::as_str)
+    }
     /// [`Catalog::label_name`].
     pub fn name(&self, l: ColorLabel) -> String {
         label_name_in(&self.0, l)
     }
-    /// [`Catalog::label_from_name`].
+    /// [`Catalog::label_from_file`].
     pub fn label(&self, name: &str) -> Option<ColorLabel> {
-        label_from_name_in(&self.0, name)
+        label_from_file_in(&self.0, name)
+    }
+    /// [`Catalog::keeps_label_name`].
+    pub fn keeps(&self, name: &str, label: ColorLabel) -> bool {
+        keeps_label_name_in(&self.0, name, label)
     }
 }
 
@@ -487,6 +506,14 @@ fn label_from_name_in(custom: &BTreeMap<ColorLabel, String>, name: &str) -> Opti
     // any case, accents included (Été / été), as rules compare names
     let name_lower = name.to_lowercase();
     custom.iter().find(|(_, n)| n.trim().to_lowercase() == name_lower).map(|(l, _)| *l).or_else(|| ColorLabel::parse(name))
+}
+
+fn label_from_file_in(custom: &BTreeMap<ColorLabel, String>, name: &str) -> Option<ColorLabel> {
+    label_from_name_in(custom, name).or_else(|| lightroom_labels::default_label(name))
+}
+
+fn keeps_label_name_in(custom: &BTreeMap<ColorLabel, String>, name: &str, label: ColorLabel) -> bool {
+    !custom.contains_key(&label) && label_from_name_in(custom, name).is_none() && lightroom_labels::default_label(name) == Some(label)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -664,6 +691,8 @@ struct Changes {
     /// The latest revision made by an op that changed more than photos of its own (an album, a stack…): what it
     /// changed for which photos is not known.
     broad: u64,
+    /// The same, leaving out the ops that only change albums (what is in them, their names, order or rules).
+    beyond_albums: u64,
     /// The latest revision made by an op that changed the keyword list ([`Aspects::KEYWORD_LIST`]).
     keyword_list: u64,
     /// The latest revision made by an op that gave a photo that is there another file.
@@ -1144,6 +1173,16 @@ impl Catalog {
     pub fn label_from_name(&self, name: &str) -> Option<ColorLabel> {
         label_from_name_in(&self.label_names, name)
     }
+    /// The label a name read from a file or another app's catalog stands for: as [`Catalog::label_from_name`], else
+    /// Lightroom's default name for a colour in any of its languages.
+    pub fn label_from_file(&self, name: &str) -> Option<ColorLabel> {
+        label_from_file_in(&self.label_names, name)
+    }
+    /// Whether a save of a photo labelled `label` leaves `name` in a file: Lightroom's default name for that colour in
+    /// another language, where the library has no name of its own for it.
+    pub fn keeps_label_name(&self, name: &str, label: ColorLabel) -> bool {
+        keeps_label_name_in(&self.label_names, name, label)
+    }
 
     // ---- writes
 
@@ -1183,20 +1222,32 @@ impl Catalog {
 
     /// Whether every change since the catalog was at `revision` is remembered photo by photo.
     fn remembers(&self, revision: u64) -> bool {
-        self.changes.seen == self.revision && revision <= self.revision && revision >= self.changes.floor && self.changes.broad <= revision
+        self.lists_since(revision) && self.changes.broad <= revision
+    }
+
+    /// Whether every photo changed since the catalog was at `revision` is still listed.
+    fn lists_since(&self, revision: u64) -> bool {
+        self.changes.seen == self.revision && revision <= self.revision && revision >= self.changes.floor
+    }
+
+    /// [`Catalog::touched_since`] for what reads the photos themselves and looks at the albums on its own: ops that
+    /// only change albums don't make the answer unknown.
+    pub fn photos_touched_since(&self, revision: u64) -> Option<Vec<PhotoId>> {
+        (self.lists_since(revision) && self.changes.beyond_albums <= revision).then(|| self.listed_since(revision))
+    }
+
+    fn listed_since(&self, revision: u64) -> Vec<PhotoId> {
+        let mut ids: Vec<PhotoId> = self.changes.touched.iter().filter(|(r, _, _)| *r > revision).map(|(_, id, _)| *id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
 
     /// The photos changed, added or removed since the catalog was at `revision`, each once. `None` when that is not
     /// known: an op since then changed more than photos of its own, or it was too long ago. Then anything may
     /// have changed.
     pub fn touched_since(&self, revision: u64) -> Option<Vec<PhotoId>> {
-        if !self.remembers(revision) {
-            return None;
-        }
-        let mut ids: Vec<PhotoId> = self.changes.touched.iter().filter(|(r, _, _)| *r > revision).map(|(_, id, _)| *id).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        Some(ids)
+        self.remembers(revision).then(|| self.listed_since(revision))
     }
 
     /// What is remembered of the latest changes is of another past when the revision was set from outside.
@@ -1241,6 +1292,7 @@ impl Catalog {
         // the revision was set from outside: what is remembered is of another past
         self.forget_other_past();
         let broad = self.changes.broad;
+        let beyond_albums = self.changes.beyond_albums;
         let keyword_list = self.changes.keyword_list;
         let files = self.changes.files;
         self.changes.torn = false;
@@ -1263,6 +1315,7 @@ impl Catalog {
                     // after an op of a wider reach)
                     self.changes.torn = false;
                     self.changes.broad = made;
+                    self.changes.beyond_albums = made;
                     self.revision = made;
                     self.changes.seen = made;
                 } else {
@@ -1273,6 +1326,7 @@ impl Catalog {
                         self.changes.touched.pop_back();
                     }
                     self.changes.broad = broad;
+                    self.changes.beyond_albums = beyond_albums;
                     self.changes.keyword_list = keyword_list;
                     self.changes.files = files;
                 }
@@ -1429,18 +1483,22 @@ impl Catalog {
             | Op::RenameAlbum { .. }
             | Op::MoveAlbum { .. }
             | Op::SetAlbumOrder { .. }
+            | Op::SetAlbumLabel { .. }
             | Op::SetAlbumPhotos { .. }
             | Op::SetAlbumPhotoOrder { .. }
             | Op::SetAlbumCover { .. }
             | Op::SetAlbumCreation { .. }
-            | Op::SetAlbumRules { .. }
-            | Op::AddStack { .. }
+            | Op::SetAlbumRules { .. } => self.changes.broad = self.revision.saturating_add(1),
+            Op::AddStack { .. }
             | Op::RemoveStack { .. }
             | Op::SetStack { .. }
             | Op::SetLabelName { .. }
             | Op::SetBrowsed { .. }
             | Op::SetFolderRecord { .. }
-            | Op::SetSavedLocation { .. } => self.changes.broad = self.revision.saturating_add(1),
+            | Op::SetSavedLocation { .. } => {
+                self.changes.broad = self.revision.saturating_add(1);
+                self.changes.beyond_albums = self.changes.broad;
+            }
             // (the import journal: nothing a filter, tally or sort reads)
             Op::ImportChunk { .. } | Op::ImportUnchunk { .. } | Op::ImportStatus { .. } | Op::ImportDrop { .. } => {}
             // (no photo matches, counts or sorts by it: only lists of keywords change)
@@ -1656,6 +1714,10 @@ impl Catalog {
             Op::SetAlbumOrder { id, order } => {
                 let a = self.album_mut(id)?;
                 Op::SetAlbumOrder { id, order: std::mem::replace(&mut a.order, order) }
+            }
+            Op::SetAlbumLabel { id, label } => {
+                let a = self.album_mut(id)?;
+                Op::SetAlbumLabel { id, label: std::mem::replace(&mut a.label, label) }
             }
             Op::SetAlbumPhotos { id, photos } => {
                 // the field, not `album_mut`: the index is updated while the album is borrowed
@@ -2253,6 +2315,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::RenameAlbum { .. }
         | Op::MoveAlbum { .. }
         | Op::SetAlbumOrder { .. }
+        | Op::SetAlbumLabel { .. }
         | Op::SetAlbumPhotos { .. }
         | Op::SetAlbumCover { .. }
         | Op::AddStack { .. }
@@ -2496,6 +2559,9 @@ mod tests_non_finite;
 #[cfg(test)]
 mod tests_open_writes_nothing;
 #[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_publish;
+#[cfg(test)]
 mod tests_quality;
 #[cfg(test)]
 mod tests_random_worlds;
@@ -2503,6 +2569,9 @@ mod tests_random_worlds;
 mod tests_record;
 #[cfg(test)]
 mod tests_repair;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_replay;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_restore;

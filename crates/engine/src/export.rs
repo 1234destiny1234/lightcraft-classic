@@ -99,7 +99,7 @@ pub(crate) fn read_source_file(path: &str, check: &dyn Fn() -> Result<(), String
         check()?;
         let n = (&mut f).take(SOURCE_READ_CHUNK).read_to_end(&mut bytes).map_err(|e| format!("{path}: {e}"))?;
         if let Some(why) = size_changed(len, bytes.len() as u64, n == 0) {
-            return Err(format!("{path}: {why}"));
+            return Err(per_file(&path, &why));
         }
         if n == 0 {
             return Ok(bytes);
@@ -111,11 +111,25 @@ pub(crate) fn read_source_file(path: &str, check: &dyn Fn() -> Result<(), String
 /// program is writing it, and what was read is not the file.
 fn size_changed(len: u64, got: u64, at_end: bool) -> Option<&'static str> {
     if got > len {
-        Some("the file grew while it was being exported; export it again")
+        Some(lcc_brand::msgid("the file grew while it was being exported; export it again"))
     } else if at_end && got < len {
-        Some("the file got shorter while it was being exported; export it again")
+        Some(lcc_brand::msgid("the file got shorter while it was being exported; export it again"))
     } else {
         None
+    }
+}
+
+/// An export's reason `why` about the photo, file or parameter `name`, kept so that a frontend can show the reason translated.
+fn per_file(name: &dyn std::fmt::Display, why: &dyn std::fmt::Display) -> String {
+    crate::said::message("{name}: {why}", &[("name", name), ("why", why)])
+}
+
+/// A render's reason `why` with the photo's file `name` before it, unless the reason already starts with that name (as
+/// Denoise's and the export's size refusals do).
+pub(crate) fn naming(name: &str, why: String) -> String {
+    match why.strip_prefix(name) {
+        Some(rest) if rest.starts_with(": ") => why,
+        _ => per_file(&name, &why),
     }
 }
 
@@ -146,7 +160,7 @@ pub(crate) fn copy_file(src: &std::path::Path, len: u64, dest: &str, new: bool, 
         Err(e) if new && e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
         // (the bare word when nothing else went wrong: the batch then ends as cancelled)
         Err(e) if e.to_string() == CANCELLED => Err(CANCELLED.to_string()),
-        Err(e) => Err(format!("{dest}: {e}")),
+        Err(e) => Err(per_file(&dest, &e)),
     }
 }
 
@@ -170,12 +184,12 @@ fn pour(src: &std::path::Path, len: u64, w: &mut dyn std::io::Write, stop: &dyn 
             return Err(Error::other(CANCELLED));
         }
         match size_changed(len, got, false) {
-            Some(why) => Err(Error::other(format!("{name}: {why}"))),
+            Some(why) => Err(Error::other(per_file(&name, &why))),
             None => Ok(()),
         }
     })?;
     match size_changed(len, got, true) {
-        Some(why) => Err(Error::other(format!("{name}: {why}"))),
+        Some(why) => Err(Error::other(per_file(&name, &why))),
         None => Ok(()),
     }
 }
@@ -183,7 +197,12 @@ fn pour(src: &std::path::Path, len: u64, w: &mut dyn std::io::Write, stop: &dyn 
 /// An empty buffer with room for a `len`-byte file at `path`, or an error saying the file is too
 /// large to export from memory, when that room can't be had.
 fn source_buffer(path: &str, len: u64) -> Result<Vec<u8>, String> {
-    let too_large = || format!("{path}: the file ({:.1} GB) is too large to export from memory here", len as f64 / 1e9);
+    let too_large = || {
+        crate::said::message(
+            lcc_brand::msgid("{path}: the file ({size} GB) is too large to export from memory here"),
+            &[("path", &path), ("size", &format!("{:.1}", len as f64 / 1e9))],
+        )
+    };
     let n = usize::try_from(len).map_err(|_| too_large())?;
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(n).map_err(|_| too_large())?;
@@ -658,20 +677,20 @@ pub fn subfolder_problem(name: &str) -> Option<&'static str> {
         return None;
     }
     if t.chars().any(|c| matches!(c, '/' | '\\' | ':') || c.is_control()) {
-        return Some("the subfolder must be one folder name, without `/`, `\\`, `:` or control characters");
+        return Some(lcc_brand::msgid("the subfolder must be one folder name, without `/`, `\\`, `:` or control characters"));
     }
     if t.chars().all(|c| c == '.') {
-        return Some("the subfolder can't be `.` or `..`");
+        return Some(lcc_brand::msgid("the subfolder can't be `.` or `..`"));
     }
     if t.len() > crate::rename::MAX_NAME_BYTES {
-        return Some("the subfolder name is longer than a file system takes (255 bytes)");
+        return Some(lcc_brand::msgid("the subfolder name is longer than a file system takes (255 bytes)"));
     }
     // a name every file system takes: no character Windows refuses (`* ? " < > |`), no leading or trailing dot or space, and no
     // device name Windows reserves (`CON`, `NUL`, `COM1`…, also before a dot), as for a file name
     if portable_stem(t) != t {
-        return Some(
+        return Some(lcc_brand::msgid(
             "the subfolder can't hold `* ? \" < > |`, start or end with a dot or space, or be a reserved Windows name such as `CON` or `NUL`",
-        );
+        ));
     }
     None
 }
@@ -706,30 +725,36 @@ pub struct ExportPreset {
 /// The group a built-in preset sits in.
 pub fn builtin_group(name: &str) -> &'static str {
     match name {
-        "JPEG (Large)" | "Full Resolution Master" => "Full size",
-        "Original + Settings" | "DNG" => "Originals",
-        _ => "Web and social",
+        "JPEG (Large)" | "Full Resolution Master" => lcc_brand::msgid("Full size"),
+        "Original + Settings" | "DNG" => lcc_brand::msgid("Originals"),
+        _ => lcc_brand::msgid("Web and social"),
     }
 }
 
 /// The built-in groups, in the order shown.
-pub const BUILTIN_GROUPS: [&str; 3] = ["Full size", "Web and social", "Originals"];
+pub const BUILTIN_GROUPS: [&str; 3] = [lcc_brand::msgid("Full size"), lcc_brand::msgid("Web and social"), lcc_brand::msgid("Originals")];
 
 /// The built-in export presets (File → Export with Preset).
 pub fn builtin_presets() -> Vec<ExportPreset> {
     let p = |name: &str, params: serde_json::Value| ExportPreset { name: name.into(), params, ..Default::default() };
     vec![
-        p("JPEG (Small)", serde_json::json!({"format": "jpeg", "quality": 85, "longEdge": 2048, "colorSpace": "srgb"})),
-        p("JPEG (Large)", serde_json::json!({"format": "jpeg", "quality": 92, "longEdge": 0, "colorSpace": "srgb"})),
-        p("Original + Settings", serde_json::json!({"format": "original"})),
+        p(lcc_brand::msgid("JPEG (Small)"), serde_json::json!({"format": "jpeg", "quality": 85, "longEdge": 2048, "colorSpace": "srgb"})),
+        p(lcc_brand::msgid("JPEG (Large)"), serde_json::json!({"format": "jpeg", "quality": 92, "longEdge": 0, "colorSpace": "srgb"})),
+        p(lcc_brand::msgid("Original + Settings"), serde_json::json!({"format": "original"})),
         p("DNG", serde_json::json!({"format": "dng"})),
-        p("Instagram Feed", serde_json::json!({"format": "jpeg", "quality": 85, "longEdge": 1080, "colorSpace": "srgb", "sharpen": "screen"})),
         p(
-            "Instagram Story / Reel",
+            lcc_brand::msgid("Instagram Feed"),
+            serde_json::json!({"format": "jpeg", "quality": 85, "longEdge": 1080, "colorSpace": "srgb", "sharpen": "screen"}),
+        ),
+        p(
+            lcc_brand::msgid("Instagram Story / Reel"),
             serde_json::json!({"format": "jpeg", "quality": 85, "longEdge": 1920, "colorSpace": "srgb", "sharpen": "screen"}),
         ),
-        p("Web / Portfolio", serde_json::json!({"format": "jpeg", "quality": 85, "longEdge": 2048, "colorSpace": "srgb", "metadata": "copyright"})),
-        p("Full Resolution Master", serde_json::json!({"format": "jpeg", "quality": 95, "longEdge": 0, "colorSpace": "displayP3"})),
+        p(
+            lcc_brand::msgid("Web / Portfolio"),
+            serde_json::json!({"format": "jpeg", "quality": 85, "longEdge": 2048, "colorSpace": "srgb", "metadata": "copyright"}),
+        ),
+        p(lcc_brand::msgid("Full Resolution Master"), serde_json::json!({"format": "jpeg", "quality": 95, "longEdge": 0, "colorSpace": "displayP3"})),
     ]
 }
 
@@ -1056,7 +1081,9 @@ fn read_watermark_logo(path: &str) -> Result<std::sync::Arc<Rgba8>, String> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     static CACHE: Mutex<Option<HashMap<String, (std::time::SystemTime, Arc<Rgba8>)>>> = Mutex::new(None);
-    let modified = std::fs::metadata(path).and_then(|m| m.modified()).map_err(|e| format!("can't read {path}: {e}"))?;
+    let modified = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map_err(|e| crate::said::message(lcc_brand::msgid("can't read {path}: {error}"), &[("path", &path), ("error", &e)]))?;
     let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let map = c.get_or_insert_with(HashMap::new);
     if let Some((m, img)) = map.get(path)
@@ -1076,7 +1103,12 @@ fn read_watermark_logo(path: &str) -> Result<std::sync::Arc<Rgba8>, String> {
 pub(crate) fn check_watermark_graphic(o: &ExportOptions) -> Result<Option<std::sync::Arc<Rgba8>>, String> {
     let Some(path) = o.watermark.as_ref().map(|w| w.image.trim()).filter(|p| !p.is_empty()) else { return Ok(None) };
     read_watermark_logo(path).map(Some).map_err(|why| {
-        format!("the watermark graphic can't be used ({why}); choose it again in the watermark settings, or turn the watermark off, and export again")
+        crate::said::message(
+            lcc_brand::msgid(
+                "the watermark graphic can't be used ({why}); choose it again in the watermark settings, or turn the watermark off, and export again",
+            ),
+            &[("why", &why)],
+        )
     })
 }
 
@@ -1108,14 +1140,16 @@ const GRAPHIC_MAX_FILE_BYTES: u64 = 256 << 20;
 fn read_graphic_within(path: &str, max_pixels: u64, max_bytes: u64) -> Result<Rgba8, String> {
     let bytes = crate::bounded_read::read_bounded(std::path::Path::new(path), GRAPHIC_MAX_FILE_BYTES).map_err(|e| match e {
         // the limit is named, so the person can tell why a file that opens elsewhere is refused
-        crate::bounded_read::ReadError::TooLarge(n) => {
-            format!("can't read {path}: {n} bytes is over the {} MB limit for a graphic", GRAPHIC_MAX_FILE_BYTES >> 20)
-        }
-        e => format!("can't read {path}: {e}"),
+        crate::bounded_read::ReadError::TooLarge(n) => crate::said::message(
+            lcc_brand::msgid("can't read {path}: {bytes} bytes is over the {max} MB limit for a graphic"),
+            &[("path", &path), ("bytes", &n), ("max", &(GRAPHIC_MAX_FILE_BYTES >> 20))],
+        ),
+        e => crate::said::message(lcc_brand::msgid("can't read {path}: {error}"), &[("path", &path), ("error", &e)]),
     })?;
     let opts = lcc_codecs::DecodeOptions { max_pixels, max_bytes, ..Default::default() };
     guarded_decode(path, || {
-        let decoded = lcc_codecs::decode(&bytes, opts).map_err(|e| format!("can't decode {path}: {e}"))?;
+        let decoded = lcc_codecs::decode(&bytes, opts)
+            .map_err(|e| crate::said::message(lcc_brand::msgid("can't decode {path}: {error}"), &[("path", &path), ("error", &e)]))?;
         Ok(decoded.to_srgb8().into_oriented(lcc_geom::Orientation::from_exif(decoded.orientation)))
     })
 }
@@ -1368,8 +1402,9 @@ impl MetadataGroup {
 }
 
 /// Why a custom metadata selection is refused for an Original.
-pub const ORIGINAL_CUSTOM: &str =
-    "custom metadata isn't available for Original: the file is copied unchanged; export as JPEG, TIFF or DNG to choose the metadata";
+pub const ORIGINAL_CUSTOM: &str = lcc_brand::msgid(
+    "custom metadata isn't available for Original: the file is copied unchanged; export as JPEG, TIFF or DNG to choose the metadata",
+);
 
 /// The neutral `UniqueCameraModel` of a Render to DNG under a custom selection that doesn't name the camera (or whose
 /// source names none): no camera, and not the app.
@@ -1632,7 +1667,7 @@ pub const DEFAULT_EXPORT_LONG_EDGE: u32 = 3000;
 /// folders at once would only race the first (the same rule as the front end's `an export is already running`).
 pub fn ensure_none_running(activity: &crate::activity::Activity) -> Result<(), String> {
     if activity.is_running("export") {
-        Err("an export is already running: wait for it to finish, or stop it (activity.cancel)".into())
+        Err(lcc_brand::msgid("an export is already running: wait for it to finish, or stop it (activity.cancel)").into())
     } else {
         Ok(())
     }
@@ -1760,7 +1795,7 @@ pub const OPTION_PARAMS: &[&str] = &OPTION_PARAMS_ARRAY;
 /// Why an export can't add its files to Apple Photos on this platform (`None`: it can, when the
 /// session has the runner; see [`crate::Session::after_export`]).
 pub fn apple_photos_unsupported() -> Option<&'static str> {
-    (!cfg!(target_os = "macos")).then_some("Apple Photos is only available on macOS")
+    (!cfg!(target_os = "macos")).then_some(lcc_brand::msgid("Apple Photos is only available on macOS"))
 }
 
 /// The keys of a `watermark` object ([`Watermark`], camelCase). `inset` sets `insetX` and `insetY`
@@ -2044,7 +2079,7 @@ impl ExportOptions {
                     if boolean(k, v)?
                         && let Some(why) = apple_photos_unsupported()
                     {
-                        return Err(bad(format!("`{k}`: {why}")));
+                        return Err(bad(per_file(&format!("`{k}`"), &why)));
                     }
                 }
                 "photosAlbum" => {
@@ -2054,7 +2089,7 @@ impl ExportOptions {
                 }
                 "subfolder" => {
                     if let Some(why) = subfolder_problem(string(cmd, k, v)?) {
-                        return Err(bad(format!("`{k}`: {why}")));
+                        return Err(bad(per_file(&format!("`{k}`"), &why)));
                     }
                 }
                 "naming" | "customText" | "path" | "dir" | "preset" => {
@@ -2782,9 +2817,12 @@ fn rgb_of(img: Cow<'_, Rgba8>) -> Vec<u8> {
 /// The Exif block of `meta` for an encoder, or the export's error when it can't be serialised: a file is never written
 /// with an empty block in its place (FX-189).
 pub(crate) fn exif_block(meta: Option<&Metadata>) -> Result<Option<Vec<u8>>, String> {
-    meta.map(lcc_meta::write_exif)
-        .transpose()
-        .map_err(|e| format!("the photo's Exif metadata could not be written ({e}); export with Metadata set to None to leave it out"))
+    meta.map(lcc_meta::write_exif).transpose().map_err(|e| {
+        crate::said::message(
+            lcc_brand::msgid("the photo's Exif metadata could not be written ({error}); export with Metadata set to None to leave it out"),
+            &[("error", &e)],
+        )
+    })
 }
 
 /// What a file embeds beside its pixels: the colour profile, the Exif block and the XMP packet, and the print
@@ -2948,7 +2986,7 @@ fn fit_jpeg(
             return Ok((b, pick));
         }
         if pick <= 1 {
-            return Err(format!("cannot fit within {kb} KB"));
+            return Err(crate::said::message(lcc_brand::msgid("cannot fit within {kb} KB"), &[("kb", &kb)]));
         }
         // the mosaic misjudged this photo: correct the curve with what this encode gave
         (q_at, file_at) = (pick, b.len());
@@ -3033,6 +3071,27 @@ fn finish_deep_over_at<'a>(img: &'a DeepImage, alpha: Option<&mut Plane>, o: &Ex
     std::borrow::Cow::Owned(img)
 }
 
+/// The 8-bit picture `img` of colour space `space` as sRGB, colours outside it cut off.
+pub fn to_srgb8(img: &mut Rgba8, space: OutputSpace) {
+    if space == OutputSpace::Srgb {
+        return;
+    }
+    let trc = space.trc();
+    let m = lcc_color::RgbSpace::to_space(&space.rgb_space(), &lcc_color::SRGB).to_f32();
+    let lut: [f32; 256] = std::array::from_fn(|v| trc.decode(v as f32 / 255.0));
+    lcc_raster::par_rows(&mut img.data, img.width.max(1), |_, row| {
+        for p in row {
+            let lin = [0, 1, 2].map(|c| lut.get(usize::from(p[c])).copied().unwrap_or(0.0));
+            let out = [0, 1, 2].map(|i| {
+                let v = (0..3).map(|k| m[i][k] * lin[k]).sum::<f32>();
+                lcc_color::transfer::linear_to_srgb(if v.is_finite() { v.max(0.0) } else { 0.0 })
+            });
+            let v: [u8; 3] = out.map(|v| (v * 255.0 + 0.5) as u8);
+            *p = [v[0], v[1], v[2], p[3]];
+        }
+    });
+}
+
 /// Encode a gain map file of `o.format` (JPEG, AVIF or JPEG XL; see [`ExportOptions::gain_map`])
 /// from an SDR and an HDR rendition: the JPEG path with its file-size limit, or the single encode
 /// of AVIF and JPEG XL (their gain map is written once, with the base).
@@ -3047,30 +3106,14 @@ fn encode_gain_map_file(
         ExportFormat::Jpeg => encode_gain_map_with_quality(sdr, hdr, o, meta, check),
         ExportFormat::Avif | ExportFormat::Jxl => {
             note_encode();
-            use lcc_codecs::gainmap;
             let mut t = lap_clock();
             let base = finish_8bit(sdr, o);
             let hdr = finish_deep(hdr, o);
             lap("gain map: output sharpening and watermark", &mut t);
-            check()?;
-            let DeepSamples::F32(hv) = &hdr.samples else {
-                return Err("HDR export needs a float HDR render".into());
-            };
-            let (w, h) = (base.width, base.height);
-            if (hdr.width, hdr.height) != (w, h) || hv.len() < w * h * 3 {
-                return Err("HDR and SDR renders differ in size".into());
-            }
-            let space = o.effective_space();
-            let sdr_lin = linear_of_8bit(&base, space.trc());
-            let hdr_lin: &[[f32; 3]] = hv.as_chunks::<3>().0;
-            lap("gain map: SDR to linear", &mut t);
-            check()?;
-            // the map is measured against the base as written (decoded from its 8-bit codes)
-            let (map, gm) =
-                gainmap::compute(&sdr_lin, hdr_lin, w, h, space.luma(), &gainmap::GainMapOptions::default()).map_err(|e| e.to_string())?;
-            drop(sdr_lin);
+            let (map, gm) = gain_map_of(&base, &hdr, o, check)?;
             lap("gain map: compute", &mut t);
             check()?;
+            let space = o.effective_space();
             let embedded = Embedded::of_export(space, None, meta, o)?;
             let em = embedded.encode_meta();
             let e = EncodeImage::rgba8(&base);
@@ -3085,6 +3128,43 @@ fn encode_gain_map_file(
         }
         f => Err(format!("{f:?} cannot carry a gain map")),
     }
+}
+
+/// The gain map that turns `base` (the finished SDR picture, 8-bit in `o`'s output space) into `hdr` (the finished
+/// float HDR rendition, same space and size): what every gain map file holds, and what a preview of one rebuilds its
+/// HDR picture from. Every setting of the map is made here.
+pub(crate) fn gain_map_of(
+    base: &Rgba8,
+    hdr: &DeepImage,
+    o: &ExportOptions,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<(lcc_codecs::gainmap::GainImage, lcc_codecs::gainmap::GainMapMeta), String> {
+    use lcc_codecs::gainmap;
+    check()?;
+    let DeepSamples::F32(hv) = &hdr.samples else {
+        return Err("HDR export needs a float HDR render".into());
+    };
+    let (w, h) = (base.width, base.height);
+    if (hdr.width, hdr.height) != (w, h) || hv.len() < w * h * 3 {
+        return Err("HDR and SDR renders differ in size".into());
+    }
+    let space = o.effective_space();
+    // the map is measured against the base as written (decoded from its 8-bit codes)
+    let sdr_lin = linear_of_8bit(base, space.trc());
+    let hdr_lin: &[[f32; 3]] = hv.as_chunks::<3>().0;
+    check()?;
+    // JPEG: one gain per colour, at half resolution, so a bright saturated colour keeps its colour. The AVIF and
+    // JPEG XL writers take a single channel
+    let jpeg = o.format == ExportFormat::Jpeg;
+    let options = gainmap::GainMapOptions { multichannel: jpeg, ..Default::default() };
+    let (map, mut gm) = gainmap::compute(&sdr_lin, hdr_lin, w, h, space.luma(), &options).map_err(|e| e.to_string())?;
+    if jpeg {
+        // the headroom is what a screen needs to show the picture: no more than the HDR render reaches, however
+        // large a gain is (a channel that is black in the SDR picture only has a large one)
+        let peak = hdr_peak(hdr_lin.get(..w * h).unwrap_or(hdr_lin), w);
+        gm.alternate_headroom = gm.alternate_headroom.min(peak.log2()).max(1e-3);
+    }
+    Ok((map, gm))
 }
 
 /// Encode an ISO 21496-1 gain map JPEG from the SDR rendition `sdr` (8-bit, in the output space)
@@ -3113,30 +3193,10 @@ fn encode_gain_map_with_quality(
     let base = finish_8bit(sdr, o);
     let hdr = finish_deep(hdr, o);
     lap("gain map: output sharpening and watermark", &mut t);
-    check()?;
-    let DeepSamples::F32(hv) = &hdr.samples else {
-        return Err("HDR export needs a float HDR render".into());
-    };
-    let (w, h) = (base.width, base.height);
-    if (hdr.width, hdr.height) != (w, h) || hv.len() < w * h * 3 {
-        return Err("HDR and SDR renders differ in size".into());
-    }
-    let space = o.effective_space();
-    let sdr_lin = linear_of_8bit(&base, space.trc());
-    let hdr_lin: &[[f32; 3]] = hv.as_chunks::<3>().0;
-    lap("gain map: SDR to linear", &mut t);
-    check()?;
-    // one gain per colour, at half resolution: a bright saturated colour keeps its colour (JPEG only; the
-    // AVIF writer takes a single channel)
-    let options = gainmap::GainMapOptions { multichannel: true, ..Default::default() };
-    let (map, mut gm) = gainmap::compute(&sdr_lin, hdr_lin, w, h, space.luma(), &options).map_err(|e| e.to_string())?;
-    // the headroom is what a screen needs to show the picture: no more than the HDR render reaches, however
-    // large a gain is (a channel that is black in the SDR picture only has a large one)
-    let peak = hdr_peak(hdr_lin.get(..w * h).unwrap_or(hdr_lin), w);
-    gm.alternate_headroom = gm.alternate_headroom.min(peak.log2()).max(1e-3);
-    drop(sdr_lin);
+    let (map, gm) = gain_map_of(&base, &hdr, o, check)?;
     lap("gain map: compute", &mut t);
     check()?;
+    let space = o.effective_space();
     let embedded = Embedded::of_export(space, None, meta, o)?;
     let em = embedded.encode_meta();
     let sub = if o.limit_kb.is_some() { ChromaSubsampling::S420 } else { ChromaSubsampling::S444 };
@@ -3772,15 +3832,25 @@ fn original_embeds_xmp_location(bytes: &[u8], label: &str, is_location: fn(&str)
     };
     let mut found = false;
     for packet in ordinary_packets.iter().map(String::as_str).chain(embedded.xmp_extended.as_deref()) {
-        let xmp = lcc_meta::parse_xmp(packet)
-            .map_err(|e| format!("{label}: can't verify location metadata in this original file: malformed embedded XMP: {e}"))?;
+        let xmp = lcc_meta::parse_xmp(packet).map_err(|e| {
+            crate::said::message(
+                lcc_brand::msgid("{name}: can't verify location metadata in this original file: {why}"),
+                &[("name", &label), ("why", &crate::said::message(lcc_brand::msgid("malformed embedded XMP: {error}"), &[("error", &e)]))],
+            )
+        })?;
         if xmp.properties_truncated {
-            return Err(format!("{label}: can't verify location metadata in this original file: embedded XMP property limit was exceeded"));
+            return Err(crate::said::message(
+                lcc_brand::msgid("{name}: can't verify location metadata in this original file: {why}"),
+                &[("name", &label), ("why", &lcc_brand::msgid("embedded XMP property limit was exceeded"))],
+            ));
         }
         found |= xmp.states(is_location);
     }
     if embedded.chunk_walk_incomplete {
-        return Err(format!("{label}: can't verify location metadata in this original file: embedded PNG/WebP chunk stream is incomplete"));
+        return Err(crate::said::message(
+            lcc_brand::msgid("{name}: can't verify location metadata in this original file: {why}"),
+            &[("name", &label), ("why", &lcc_brand::msgid("embedded PNG/WebP chunk stream is incomplete"))],
+        ));
     }
     // Exif GPS coordinates count as the `exif:GPS…` properties do, also when a missing hemisphere
     // ref keeps them from reading as a position
@@ -3860,12 +3930,18 @@ impl Exported {
         };
         match crate::bounded_read::read_bounded(file, MAX_MOVIE_IN_MEMORY) {
             Ok(b) => Ok(std::borrow::Cow::Owned(b)),
-            Err(crate::bounded_read::ReadError::TooLarge(n)) => Err(format!(
-                "{}: the {what} is {} MB, more than the {} MB that can be sent in one piece; export it to a folder instead",
-                self.file_name,
-                n >> 20,
-                MAX_MOVIE_IN_MEMORY >> 20
-            )),
+            Err(crate::bounded_read::ReadError::TooLarge(n)) => {
+                let template = if what == "movie" {
+                    lcc_brand::msgid(
+                        "{name}: the movie is {size} MB, more than the {max} MB that can be sent in one piece; export it to a folder instead",
+                    )
+                } else {
+                    lcc_brand::msgid(
+                        "{name}: the file is {size} MB, more than the {max} MB that can be sent in one piece; export it to a folder instead",
+                    )
+                };
+                Err(crate::said::message(template, &[("name", &self.file_name), ("size", &(n >> 20)), ("max", &(MAX_MOVIE_IN_MEMORY >> 20))]))
+            }
             Err(e) => Err(format!("{}: {e}", self.file_name)),
         }
     }
@@ -3975,6 +4051,15 @@ fn full_preview_on(p: &lcc_catalog::Photo, o: &ExportOptions, limit: usize, gpu:
     } else {
         FullPreview::TooLarge
     }
+}
+
+/// [`full_preview`] for a preview that also shows HDR ([`crate::export_hdr_preview`]): the plan, and whether HDR is
+/// part of it at full size. When only the SDR picture fits, the plan is the SDR one and HDR is shown from a smaller
+/// render.
+pub fn full_preview_with_hdr(p: &lcc_catalog::Photo, o: &ExportOptions, limit: usize) -> (FullPreview, bool) {
+    let (w, h) = output_size(p, o);
+    let both = full_preview(p, o, limit.saturating_sub(w.saturating_mul(h).saturating_mul(GAIN_MAP_BYTES_PER_PX)));
+    if both != FullPreview::TooLarge { (both, true) } else { (full_preview(p, o, limit), false) }
 }
 
 /// Hold `bytes` of the export's memory while a preview renders, so that it and a running export don't add up. `None`:
@@ -4156,7 +4241,7 @@ fn prepare_as(
     let named = Box::new((o.clone(), seq));
     // (also for stored settings, a publish service and saved presets, which skip the check of `app.export`)
     if o.format == ExportFormat::Original && o.metadata == MetadataPolicy::Custom {
-        return Err(format!("{}: {ORIGINAL_CUSTOM}", p.file_name));
+        return Err(per_file(&p.file_name, &ORIGINAL_CUSTOM));
     }
     let mut notes: Vec<String> = Vec::new();
     // an Original is the file itself: names of people stored inside it can't be taken out of it
@@ -4166,7 +4251,7 @@ fn prepare_as(
     let source_dir = original_folder(&p.source);
     if let Some(v) = p.video.as_ref().filter(|_| movie && o.format.is_rendered()) {
         let lcc_catalog::Source::File { path } = &p.source else {
-            return Err(format!("{}: a video clip without a file", p.file_name));
+            return Err(crate::said::message(lcc_brand::msgid("{name}: a video clip without a file"), &[("name", &p.file_name)]));
         };
         let px = (v.width as usize).saturating_mul(v.height as usize);
         let work = crate::export_video::VideoWork {
@@ -4220,7 +4305,7 @@ fn prepare_as(
         }
         // a side past the format's limit fails after the whole render: refuse before it (FX-226)
         if let Some(why) = side_limit_refusal(o, (w, h)) {
-            return Err(format!("{label}: {why}"));
+            return Err(per_file(&label, &why));
         }
         let meta = export_metadata(p, &session.catalog, o);
         let gain_map = o.gain_map();
@@ -4231,7 +4316,7 @@ fn prepare_as(
         job.key ^= EXACT_SIZE_KEY;
         let weight = render_weight(full_px, long, job.level, w.saturating_mul(h));
         if let Some(why) = too_big_for_memory((w, h), native_px, weight, crate::memory::total_ram()) {
-            return Err(format!("{label}: {why}"));
+            return Err(per_file(&label, &why));
         }
         let hdr_job = if gain_map {
             let mut hdr = session.export_job(id, w, h, o.effective_space(), OutputDepth::F32Hdr)?;
@@ -4252,7 +4337,10 @@ fn prepare_as(
         (Work::Render(Box::new(RenderWork { job, hdr_job, sdr_job: None, meta, opts, src_px, preview_scale: 1.0 })), weight)
     } else {
         let lcc_catalog::Source::File { path } = &p.source else {
-            return Err(format!("{} is a generated demo photo: it has no original file to export", p.file_name));
+            return Err(crate::said::message(
+                lcc_brand::msgid("{name} is a generated demo photo: it has no original file to export"),
+                &[("name", &p.file_name)],
+            ));
         };
         // a movie's location can sit in places no reader here checks in full (QuickTime and
         // Matroska tags, a camera's GPS track): its file is never copied when it must not carry one
@@ -4380,10 +4468,7 @@ pub fn is_video_clip(p: &lcc_catalog::Photo) -> bool {
 /// movie: nothing can decode it here, so its poster frame would be a placeholder and no movie can be written from it.
 fn unprobed_clip_refusal(p: &lcc_catalog::Photo) -> Option<String> {
     (is_video_clip(p) && p.video.is_none()).then(|| {
-        format!(
-            "{}: this video clip can't be decoded here (no size or length could be read from it), so it can't be exported as a picture or a movie; export it as Original files to copy the file",
-            p.file_name
-        )
+        crate::said::message(lcc_brand::msgid("{name}: this video clip can't be decoded here (no size or length could be read from it), so it can't be exported as a picture or a movie; export it as Original files to copy the file"), &[("name", &p.file_name)])
     })
 }
 
@@ -4397,18 +4482,21 @@ fn video_location_refusal(p: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalog
         return None;
     }
     let why = if removes_location(p, catalog, o) || p.meta.gps_removed.is_some() {
-        "can't remove the location from a video clip's original file"
+        lcc_brand::msgid("can't remove the location from a video clip's original file")
     } else if catalog.saved_locations().any(|l| l.private) {
-        "can't check that a video clip's original file holds no position inside your private places"
+        lcc_brand::msgid("can't check that a video clip's original file holds no position inside your private places")
     } else {
         return None;
     };
     let instead = if p.video.is_some() {
-        "export it in another format instead, which writes a new movie"
+        lcc_brand::msgid("export it in another format instead, which writes a new movie")
     } else {
-        "and this clip can't be decoded here to write a new movie from it"
+        lcc_brand::msgid("and this clip can't be decoded here to write a new movie from it")
     };
-    Some(format!("{}: {why}; {instead}", p.file_name))
+    Some(crate::said::message(
+        "{name}: {why}; {instead}",
+        &[("name", &p.file_name), ("why", &crate::said::message(why, &[])), ("instead", &crate::said::message(instead, &[]))],
+    ))
 }
 
 /// The warning for a resize that asked for more than is written ([`Resize::cut_by_limits`]).
@@ -4447,10 +4535,7 @@ fn side_limit_refusal(o: &ExportOptions, out: (usize, usize)) -> Option<String> 
         _ => return None,
     };
     (out.0.max(out.1) > max as usize).then(|| {
-        format!(
-            "{format} files are at most {max} pixels a side and this export would be {} × {}; choose a smaller size (Resize to) or another format",
-            out.0, out.1
-        )
+        crate::said::message(lcc_brand::msgid("{format} files are at most {max} pixels a side and this export would be {width} × {height}; choose a smaller size (Resize to) or another format"), &[("format", &format), ("max", &max), ("width", &out.0), ("height", &out.1)])
     })
 }
 
@@ -4465,12 +4550,11 @@ fn too_big_for_memory(out: (usize, usize), native_px: usize, weight: usize, ram:
         return None;
     }
     let gb = |b: usize| b as f64 / (1u64 << 30) as f64;
-    Some(format!(
-        "exporting at {} × {} needs about {:.0} GB of memory, more than this computer has ({:.0} GB); choose a smaller size",
-        out.0,
-        out.1,
-        gb(weight).ceil(),
-        gb(ram)
+    Some(crate::said::message(
+        lcc_brand::msgid(
+            "exporting at {width} × {height} needs about {need} GB of memory, more than this computer has ({ram} GB); choose a smaller size",
+        ),
+        &[("width", &out.0), ("height", &out.1), ("need", &format!("{:.0}", gb(weight).ceil())), ("ram", &format!("{:.0}", gb(ram)))],
     ))
 }
 
@@ -4602,18 +4686,8 @@ impl ExportPreview {
     /// than sRGB both are converted with the same matrix the pipeline uses.
     pub fn to_display(&self) -> (Rgba8, Option<(usize, usize, Vec<[f32; 3]>)>) {
         let to_srgb = |space: OutputSpace| lcc_color::RgbSpace::to_space(&space.rgb_space(), &lcc_color::SRGB).to_f32();
-        let trc = self.space.trc();
-        let m = to_srgb(self.space);
         let mut sdr = self.sdr.clone();
-        for p in sdr.data.iter_mut() {
-            let lin = [0, 1, 2].map(|c| trc.decode(f32::from(p[c]) / 255.0));
-            let out = [0, 1, 2].map(|i| {
-                let v = (0..3).map(|k| m[i][k] * lin[k]).sum::<f32>();
-                lcc_color::transfer::linear_to_srgb(if v.is_finite() { v.max(0.0) } else { 0.0 })
-            });
-            let v: [u8; 3] = out.map(|v| (v * 255.0 + 0.5) as u8);
-            *p = [v[0], v[1], v[2], p[3]];
-        }
+        to_srgb8(&mut sdr, self.space);
         let hdr = self.hdr.as_ref().map(|h| {
             let m = to_srgb(h.space);
             let v = match &h.samples {
@@ -4916,7 +4990,14 @@ impl PreparedExport {
         match self.work {
             Work::Video(w) => {
                 let out = crate::export_video::run(*w)?;
-                let len = std::fs::metadata(&out.file.0).map_err(|e| format!("{file_name}: the movie that was written can't be read ({e})"))?.len();
+                let len = std::fs::metadata(&out.file.0)
+                    .map_err(|e| {
+                        crate::said::message(
+                            lcc_brand::msgid("{name}: the movie that was written can't be read ({error})"),
+                            &[("name", &file_name), ("error", &e)],
+                        )
+                    })?
+                    .len();
                 Ok(Exported {
                     file_name,
                     body: ExportedBody::Movie { file: out.file, len },
@@ -5009,19 +5090,29 @@ impl PreparedExport {
                     // What decides is the file's own location, not the library's (FX-140): the
                     // library's may have been moved out of a private place, or cleared.
                     // DNG only for what the DNG export below takes
-                    let instead = || if lcc_raw::probe(&bytes).is_some() { "JPEG, TIFF or DNG" } else { "JPEG or TIFF" };
+                    let instead = || {
+                        let formats =
+                            if lcc_raw::probe(&bytes).is_some() { lcc_brand::msgid("JPEG, TIFF or DNG") } else { lcc_brand::msgid("JPEG or TIFF") };
+                        crate::said::message(formats, &[])
+                    };
                     // The file refused for any location it holds (fail closed: a PSD whose metadata can't be read
                     // might hide one); `in_private_place`: it is refused whatever else it holds.
                     let refuse_any_location = |in_private_place: bool| -> Result<(), String> {
-                        let metadata = lcc_meta::try_extract(&bytes)
-                            .map_err(|e| format!("{label}: can't verify location metadata in this original file: {e}"))?;
+                        let metadata = lcc_meta::try_extract(&bytes).map_err(|e| {
+                            crate::said::message(
+                                lcc_brand::msgid("{name}: can't verify location metadata in this original file: {why}"),
+                                &[("name", &label), ("why", &e)],
+                            )
+                        })?;
                         check()?;
                         let embeds_xmp_location = original_embeds_xmp_location(&bytes, &label, lcc_meta::is_location_property)?;
                         check()?;
                         if in_private_place || metadata.has_location() || embeds_xmp_location || lcc_meta::embeds_location(&bytes) {
-                            return Err(format!(
-                                "{label}: can't remove the location from this original file: it contains GPS or place names, or its location metadata could not be fully checked; export as {} instead",
-                                instead()
+                            return Err(crate::said::message(
+                                lcc_brand::msgid(
+                                    "{name}: can't remove the location from this original file: it contains GPS or place names, or its location metadata could not be fully checked; export as {format} instead",
+                                ),
+                                &[("name", &label), ("format", &instead())],
                             ));
                         }
                         Ok(())
@@ -5038,10 +5129,7 @@ impl PreparedExport {
                                 // coordinates could be inside a private place)
                                 let in_private_place = lcc_meta::stated_positions(&bytes)
                                     .map_err(|e| {
-                                        format!(
-                                            "{label}: can't verify that this original file's position is outside your private places: {e}; export as {} instead",
-                                            instead()
-                                        )
+                                        crate::said::message(lcc_brand::msgid("{name}: can't verify that this original file's position is outside your private places: {error}; export as {format} instead"), &[("name", &label), ("error", &e), ("format", &instead())])
                                     })?
                                     .iter()
                                     .any(|g| private_places.iter().any(|l| l.contains(lcc_geo::LatLon::new(g.latitude, g.longitude))));
@@ -5052,8 +5140,12 @@ impl PreparedExport {
                             }
                             LocationReason::Cleared => {
                                 // the position was cleared in the library: the copy must not bring it back
-                                let metadata = lcc_meta::try_extract(&bytes)
-                                    .map_err(|e| format!("{label}: can't verify location metadata in this original file: {e}"))?;
+                                let metadata = lcc_meta::try_extract(&bytes).map_err(|e| {
+                                    crate::said::message(
+                                        lcc_brand::msgid("{name}: can't verify location metadata in this original file: {why}"),
+                                        &[("name", &label), ("why", &e)],
+                                    )
+                                })?;
                                 check()?;
                                 // (the last one reads the positions inside the IPTC Extension's location structures, as the
                                 // private-places check does; after the other so that its errors say what is wrong with the file)
@@ -5061,17 +5153,11 @@ impl PreparedExport {
                                     || original_embeds_xmp_location(&bytes, &label, lcc_meta::is_gps_property)?
                                     || !lcc_meta::stated_positions(&bytes)
                                         .map_err(|e| {
-                                            format!(
-                                                "{label}: can't verify that this original file holds no GPS position: {e}; export as {} instead",
-                                                instead()
-                                            )
+                                            crate::said::message(lcc_brand::msgid("{name}: can't verify that this original file holds no GPS position: {error}; export as {format} instead"), &[("name", &label), ("error", &e), ("format", &instead())])
                                         })?
                                         .is_empty()
                                 {
-                                    return Err(format!(
-                                        "{label}: its GPS position was cleared in the library, but this original file still holds one; export as {} instead",
-                                        instead()
-                                    ));
+                                    return Err(crate::said::message(lcc_brand::msgid("{name}: its GPS position was cleared in the library, but this original file still holds one; export as {format} instead"), &[("name", &label), ("format", &instead())]));
                                 }
                             }
                         }
@@ -5089,7 +5175,7 @@ impl PreparedExport {
                     });
                 };
                 if lcc_raw::probe(&bytes).is_none() {
-                    return Err(format!("{label}: DNG export needs a raw photo"));
+                    return Err(crate::said::message(lcc_brand::msgid("{name}: DNG export needs a raw photo"), &[("name", &label)]));
                 }
                 // read by the camera's chosen decoder, as every other raw read is, so the DNG holds the mosaic the photo shows (FX-194)
                 check()?;
@@ -5131,7 +5217,12 @@ impl PreparedExport {
                 // a lossy DNG is developed, cropped and scaled as it is written: its size is the file's own
                 let (width, height) = match compression {
                     lcc_raw::DngCompression::LossyJpeg { .. } => {
-                        let written = lcc_raw::probe_info(&dng).map_err(|e| format!("{label}: the DNG that was made can't be read back: {e}"))?;
+                        let written = lcc_raw::probe_info(&dng).map_err(|e| {
+                            crate::said::message(
+                                lcc_brand::msgid("{name}: the DNG that was made can't be read back: {error}"),
+                                &[("name", &label), ("error", &e)],
+                            )
+                        })?;
                         (written.width, written.height)
                     }
                     _ => (raw.width, raw.height),
@@ -5352,7 +5443,7 @@ impl crate::Session {
             Ok(after)
         }
         #[cfg(target_arch = "wasm32")]
-        Err("Apple Photos is only available on macOS".into())
+        Err(lcc_brand::msgid("Apple Photos is only available on macOS").into())
     }
 }
 
@@ -5582,7 +5673,12 @@ pub(crate) fn another_files_sidecar<'a>(files: &'a [String], exists: &dyn Fn(&st
 /// The refusal for the file name `path` whose sidecar `theirs` belongs to another file: the one text of every caller that
 /// refuses rather than numbers ([`Exported::save`], a [`Destination`] with `exact_refuses_another_files_sidecar`).
 fn another_files_sidecar_refusal(path: &str, theirs: &str) -> String {
-    format!("{path}: not written: {theirs} belongs to another file of that name in the folder and would be replaced; choose another file name")
+    crate::said::message(
+        lcc_brand::msgid(
+            "{path}: not written: {theirs} belongs to another file of that name in the folder and would be replaced; choose another file name",
+        ),
+        &[("path", &path), ("theirs", &theirs)],
+    )
 }
 
 /// Whether the folder of the exported file `main` holds another file of its stem (compared as the volume compares names,
@@ -5927,7 +6023,7 @@ pub fn export_mix() -> bool {
 
 /// Working memory a gain map JPEG adds per output pixel ([`encode_gain_map_jpeg`]): the float HDR
 /// rendition (12 B), the SDR one in linear light (12 B) and the stages its two renders share.
-const GAIN_MAP_BYTES_PER_PX: usize = 48;
+pub const GAIN_MAP_BYTES_PER_PX: usize = 48;
 /// Mixed into an export job's key: its exact-size request renders differently from a fitted one.
 const EXACT_SIZE_KEY: u64 = 0x86e2_fadc_0917_b435;
 
@@ -6389,8 +6485,11 @@ fn check_targets(guard: &crate::originals::OriginalGuard, files: &[String], rest
     if let Some((main, sidecars)) = files.split_first()
         && sidecars.iter().any(|f| TakenNames::key(f) == TakenNames::key(main))
     {
-        return Err(format!(
-            "{main}: the photo's edits are written beside the file as an .xmp, which would be this same file; choose a name that doesn't end in .xmp"
+        return Err(crate::said::message(
+            lcc_brand::msgid(
+                "{path}: the photo's edits are written beside the file as an .xmp, which would be this same file; choose a name that doesn't end in .xmp",
+            ),
+            &[("path", &main)],
         ));
     }
     Ok(())
@@ -6472,18 +6571,24 @@ impl<'a> Placer<'a> {
     /// a file written somewhere else instead.
     fn folder_for(&self, name: &str, source_dir: Option<&str>) -> Result<String, String> {
         if let Some(why) = subfolder_problem(&self.o.subfolder) {
-            return Err(format!("{name}: {why}"));
+            return Err(per_file(&name, &why));
         }
         let base = match self.o.destination_mode {
             DestinationMode::SpecificFolder | DestinationMode::ChooseLater => self.to.dir.clone(),
             DestinationMode::SameAsOriginal => {
                 let Some(d) = source_dir else {
-                    return Err(format!(
-                        "{name}: the photo has no folder on disk (a demo photo or one in the browser's storage), so it can't be exported to the same folder as its original; choose a specific folder"
+                    return Err(crate::said::message(
+                        lcc_brand::msgid(
+                            "{name}: the photo has no folder on disk (a demo photo or one in the browser's storage), so it can't be exported to the same folder as its original; choose a specific folder",
+                        ),
+                        &[("name", &name)],
                     ));
                 };
                 if !(self.exists)(d) {
-                    return Err(format!("{name}: the original's folder is missing ({d}); reconnect it or choose a specific folder"));
+                    return Err(crate::said::message(
+                        lcc_brand::msgid("{name}: the original's folder is missing ({folder}); reconnect it or choose a specific folder"),
+                        &[("name", &name), ("folder", &d)],
+                    ));
                 }
                 d.to_string()
             }
@@ -6536,7 +6641,9 @@ impl<'a> Placer<'a> {
         let folder_and_stem = format!("{folder}{stem}");
         // the first numbered name that `ok` accepts (one rule and one limit with every other place that numbers a clash)
         let first_numbered = |ok: &dyn Fn(&str) -> bool| lcc_catalog::safe_file::first_free_numbered(&folder_and_stem, ext, 2, ok);
-        let next_name = |ok: &dyn Fn(&str) -> bool| first_numbered(ok).ok_or_else(|| format!("{requested}: no free file name"));
+        let next_name = |ok: &dyn Fn(&str) -> bool| {
+            first_numbered(ok).ok_or_else(|| crate::said::message(lcc_brand::msgid("{name}: no free file name"), &[("name", &requested)]))
+        };
         let unique = || next_name(&|p| !busy(p));
         // a file this run wrote has the name (or a sidecar's)
         let ours = |main: &str| group(main).iter().any(|p| taken.contains(p));
@@ -6573,7 +6680,7 @@ impl<'a> Placer<'a> {
                         return Ok(());
                     }
                     Some(p) => Ok(p),
-                    None => Err(format!("{requested}: no free file name")),
+                    None => Err(crate::said::message(lcc_brand::msgid("{name}: no free file name"), &[("name", &requested)])),
                 },
                 Conflict::Skip => {
                     self.out.push(json!({"photo": photo.0, "skipped": requested}));
@@ -6627,7 +6734,10 @@ impl<'a> Placer<'a> {
                 }
                 path = unique()?;
             }
-            Err(format!("{requested}: no free file name (other files kept appearing under the names tried)"))
+            Err(crate::said::message(
+                lcc_brand::msgid("{name}: no free file name (other files kept appearing under the names tried)"),
+                &[("name", &requested)],
+            ))
         });
         match written {
             Ok(Placed::Skipped(path)) => self.out.push(json!({"photo": photo.0, "skipped": path})),
@@ -7457,6 +7567,21 @@ mod tests {
         }
         std::fs::File::create(&file).unwrap().set_len(len).unwrap();
         assert_eq!(read_source_file(&path, &|| Ok(())).map(|b| b.len() as u64), Ok(len));
+    }
+
+    /// A FIFO in place of the photo of an Original export is refused, not waited on.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_as_the_source_of_an_original_export_is_refused() {
+        let dir = lcc_testkit::TempDir::new("lc-fifo-source");
+        let fifo = dir.join("pipe.nef");
+        if !lcc_testkit::make_fifo(&fifo) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let path = fifo.to_string_lossy().into_owned();
+        let e = lcc_testkit::within(20, move || read_source_file(&path, &|| Ok(())).map(|b| b.len())).expect("a FIFO must not be opened");
+        assert!(e.unwrap_err().contains("not a regular file"));
     }
 
     /// A movie or a large Original longer than what is sent in one piece is an error that says which it is, never a cut
@@ -9025,6 +9150,71 @@ mod tests {
         let o = ExportOptions { resize: Some(enlarge(10_000.0)), ..Default::default() };
         let job = prepare_export(&mut s, id, &o, 1).unwrap();
         assert!(job.notes.iter().any(|n| n.contains("larger than can be written") && n.contains("512 megapixels")), "{:?}", job.notes);
+    }
+
+    #[test]
+    fn a_reason_is_named_once_and_stays_translatable() {
+        let named = super::naming("a.jpg", "a.jpg: no model".to_string());
+        assert_eq!(named, "a.jpg: no model", "already named");
+        for why in ["no model", "a.jpg is unreadable", "a.jpg.bak: gone", "b.jpg: gone"] {
+            let named = super::naming("a.jpg", why.to_string());
+            assert_eq!(named, format!("a.jpg: {why}"));
+            let said = crate::said::recall(&named).expect("kept for the frontend to translate");
+            assert_eq!(said.template, "{name}: {why}");
+        }
+    }
+
+    /// A saved spot with no room for its buffers fails the output, rather than be left out of it: nothing is written, a
+    /// file already there stays as it is, and the same export writes it once there is room. The preview on screen still
+    /// renders without the spot.
+    #[test]
+    fn a_saved_spot_too_large_for_memory_fails_the_export_and_writes_nothing() {
+        let mut s = crate::Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let mut d = (*s.develop_of(id).expect("develop")).clone();
+        d.spots = vec![lcc_develop::Spot {
+            points: vec![lcc_geom::Point::new(0.43, 0.57)],
+            size: 0.05,
+            source_offset: Some(lcc_geom::Point::new(0.2, 0.0)),
+            ..Default::default()
+        }];
+        s.set_develop(id, d, "Heal").expect("set");
+        let dir = lcc_testkit::TempDir::new("spot-too-large");
+        let to = Destination::on_disk(dir.path().to_str().expect("a UTF-8 path").to_string(), None);
+        let export = |s: &mut crate::Session, conflict: Conflict| {
+            let o = ExportOptions { resize: Some(Resize::long_edge(200)), conflict, ..Default::default() };
+            export_batch(s, &[id], &o, &to, &mut |path, bytes| write_file(path, bytes), &|path| std::path::Path::new(path).exists())
+        };
+        let files = || {
+            let mut files: Vec<_> = std::fs::read_dir(dir.path()).expect("list").map(|e| e.expect("entry").path()).collect();
+            files.sort();
+            files
+        };
+        lcc_pipeline::spot_memory::hold_notices_for_test();
+        lcc_pipeline::spot_memory::limit_for_test(Some(1));
+        let refused = export(&mut s, Conflict::Unique);
+        lcc_pipeline::spot_memory::limit_for_test(None);
+        assert!(format!("{refused:?}").contains("healing or fill spot"), "{refused:?}");
+        assert!(files().is_empty(), "nothing is written: {:?}", files());
+
+        export(&mut s, Conflict::Unique).expect("with room for the spot the photo exports");
+        let written = files();
+        assert_eq!(written.len(), 1, "{written:?}");
+        std::fs::write(&written[0], b"the file already there").expect("replace");
+        lcc_pipeline::spot_memory::limit_for_test(Some(1));
+        let refused = export(&mut s, Conflict::Overwrite);
+        // the render on screen goes on without the spot
+        let screen = s.render_now(id, 200, 200);
+        // a print, a contact sheet or a book renders its photos the same way
+        let printed = s.render_export(id, 200, 200, lcc_pipeline::OutputSpace::Srgb, OutputDepth::U8);
+        lcc_pipeline::spot_memory::limit_for_test(None);
+        assert!(format!("{refused:?}").contains("healing or fill spot"), "{refused:?}");
+        assert_eq!(files(), written, "no other file appears");
+        assert_eq!(std::fs::read(&written[0]).expect("read"), b"the file already there", "the file there is left as it was");
+        assert!(screen.is_ok(), "{:?}", screen.err());
+        assert!(printed.err().is_some_and(|e| e.contains("healing or fill spot")));
+        let name = s.catalog.photo(id).map(|p| p.file_name.clone());
+        assert!(s.take_notices().contains(&crate::notice::Notice::SpotTooLarge { photos: name }));
     }
 
     /// A photo more than 65535 times as long as it is short (a 70000 × 1 strip) made `scale`

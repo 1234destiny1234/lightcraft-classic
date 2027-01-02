@@ -15,6 +15,14 @@ struct Page {
     detected: Option<Vec<crate::DetectedEditor>>,
 }
 
+impl Page {
+    fn toggle_row(&mut self, name: &str) {
+        self.open = (self.open.as_deref() != Some(name)).then(|| name.to_owned());
+        self.draft = None;
+        self.detected = None;
+    }
+}
+
 thread_local! {
     static PAGE: std::cell::RefCell<Page> = std::cell::RefCell::new(Page::default());
 }
@@ -124,7 +132,7 @@ pub(crate) fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         t,
         "Photo ▸ Edit In lists every editor here. The first two are built in; add as many as you like, and click a row to change what it hands over.",
     );
-    editor_row(app, ui, t, "default", "Default editor", |app, ui, t| {
+    editor_row(app, ui, t, "default", lcc_brand::msgid("Default editor"), |app, ui, t| {
         hint(ui, t, "the operating system's application for the file type: Edit in Default Editor renders the copy and hands it over");
         file_rows(ui, t, "defaultFile", &mut app.ui.settings.default_file);
     });
@@ -148,36 +156,30 @@ pub(crate) fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         if p.name.is_empty() {
             continue;
         }
-        let name = p.name.clone();
-        let row_name = name.clone();
+        let name = p.name.as_str();
         let line = summary(p);
-        let open = page(|pg| pg.open.as_deref() == Some(name.as_str()));
-        let draft = open.then(|| page(|pg| pg.draft.take())).flatten();
+        let open = page(|pg| pg.open.as_deref() == Some(name));
         row(ui, t, "", |ui| {
             let mut text = format!("{} {name}", if open { "▾" } else { "▸" });
             if !line.is_empty() {
                 text.push_str(&format!("   ·   {line}"));
             }
             let r = ui.add(egui::Button::new(RichText::new(text).strong()).frame(false));
-            crate::widgets::register(ui.ctx(), format!("button:editorRow-{row_name}"), r.rect);
+            crate::widgets::register(ui.ctx(), format!("button:editorRow-{name}"), r.rect);
             if r.clicked() {
-                page(|pg| {
-                    if pg.open.as_deref() == Some(row_name.as_str()) {
-                        pg.open = None;
-                        pg.draft = None;
-                    } else {
-                        pg.open = Some(row_name.clone());
-                        pg.detected = None;
-                    }
-                });
+                page(|pg| pg.toggle_row(name));
             }
         });
-        if open {
-            let mut draft = draft.unwrap_or_else(|| {
-                Draft::from_preset(&serde_json::to_value(presets.iter().find(|x| x.name == name).unwrap_or(p)).unwrap_or_default())
+        // A row opened by this click draws its form next frame, so only one form owns the controls.
+        if open && page(|pg| pg.open.as_deref() == Some(name)) {
+            let mut draft = page(|pg| pg.draft.take()).unwrap_or_else(|| Draft::from_preset(&serde_json::to_value(p).unwrap_or_default()));
+            form(app, ui, t, name, &mut draft);
+            // Cancel and Delete close the form. A successful rename has already saved its new draft.
+            page(|pg| {
+                if pg.open.as_deref() == Some(name) {
+                    pg.draft = Some(draft);
+                }
             });
-            form(app, ui, t, &name, &mut draft);
-            page(|pg| pg.draft = Some(draft));
             ui.add_space(4.0);
         }
     }
@@ -200,7 +202,10 @@ pub(crate) fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                     pg.draft = Some(draft);
                     pg.detected = None;
                 }),
-                Err(e) => app.toast_error(ui.ctx(), e.to_string()),
+                Err(e) => {
+                    app.command_failed("editIn.savePreset", e.to_string());
+                    app.toast_error(ui.ctx(), e.to_string());
+                }
             }
         }
     });
@@ -229,19 +234,11 @@ pub(crate) fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
 fn editor_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, key: &str, label: &str, add: impl FnOnce(&mut LccApp, &mut egui::Ui, &Tokens)) {
     let open = page(|pg| pg.open.as_deref() == Some(key));
     row(ui, t, "", |ui| {
-        let text = RichText::new(format!("{} {label}", if open { "▾" } else { "▸" })).strong();
+        let text = RichText::new(format!("{} {}", if open { "▾" } else { "▸" }, crate::i18n::tr(label))).strong();
         let r = ui.add(egui::Button::new(text).frame(false));
         crate::widgets::register(ui.ctx(), format!("button:editorRow-{key}"), r.rect);
         if r.clicked() {
-            page(|pg| {
-                if pg.open.as_deref() == Some(key) {
-                    pg.open = None;
-                    pg.draft = None;
-                } else {
-                    pg.open = Some(key.to_string());
-                    pg.detected = None;
-                }
-            });
+            page(|pg| pg.toggle_row(key));
         }
     });
     if open {
@@ -298,9 +295,10 @@ fn form(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, old_name: &str, draft: 
         let save = ui.button(tr("Save"));
         crate::widgets::register(ui.ctx(), "button:editorSave", save.rect);
         if save.clicked()
-            && let Err(e) = save_preset(app, old_name, draft)
+            && let Err((id, e)) = save_preset(app, old_name, draft)
         {
-            app.toast_error(ui.ctx(), e.to_string());
+            app.command_failed(id, e.clone());
+            app.toast_error(ui.ctx(), e);
         }
         let delete = ui.button(tr("Delete"));
         crate::widgets::register(ui.ctx(), "button:editorDelete", delete.rect);
@@ -310,7 +308,10 @@ fn form(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, old_name: &str, draft: 
                     pg.open = None;
                     pg.draft = None;
                 }),
-                Err(e) => app.toast_error(ui.ctx(), e.to_string()),
+                Err(e) => {
+                    app.command_failed("editIn.deletePreset", e.to_string());
+                    app.toast_error(ui.ctx(), e.to_string());
+                }
             }
         }
         let cancel = ui.button(tr("Cancel"));
@@ -325,11 +326,12 @@ fn form(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, old_name: &str, draft: 
     ui.add_space(4.0);
 }
 
-fn save_preset(app: &mut LccApp, old_name: &str, draft: &Draft) -> Result<(), String> {
+/// Saves the draft (and drops the preset it was renamed from); an error says which command failed.
+fn save_preset(app: &mut LccApp, old_name: &str, draft: &Draft) -> Result<(), (&'static str, String)> {
     let params = draft.to_params();
-    app.session.execute("editIn.savePreset", &params).map_err(|e| e.to_string())?;
+    app.session.execute("editIn.savePreset", &params).map_err(|e| ("editIn.savePreset", e.to_string()))?;
     if params.get("name").and_then(|v| v.as_str()).is_some_and(|n| n != old_name) {
-        app.session.execute("editIn.deletePreset", &json!({"name": old_name})).map_err(|e| e.to_string())?;
+        app.session.execute("editIn.deletePreset", &json!({"name": old_name})).map_err(|e| ("editIn.deletePreset", e.to_string()))?;
     }
     page(|pg| {
         pg.open = params.get("name").and_then(|v| v.as_str()).map(str::to_string);

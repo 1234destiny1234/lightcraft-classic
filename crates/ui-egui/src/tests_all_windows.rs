@@ -22,6 +22,11 @@ fn samples() -> Vec<Value> {
     let form = serde_json::to_value(crate::panels::publish::Form::default()).unwrap();
     let rules =
         json!({"match": "all", "rules": [{"field": "rating", "op": ">=", "value": 3}, {"field": "keywords", "op": "contains", "value": "lake"}]});
+    let labels: Vec<Value> =
+        ["Keeper", "The ones Anna asked for, to be printed and framed before the end of the year", "Later", "4", "5", "6", "7", "8", "9"]
+            .iter()
+            .map(|name| json!({"name": name, "photos": 1204, "color": null}))
+            .collect();
     vec![
         json!({"kind": "printReview", "review": {"destination": "printer", "photos": 900, "pages": 450, "sheets": 900, "paperAreaMm2": 56_000_000,
             "wholeLibrary": true, "reduced": 12, "triggers": ["sheets", "photos", "pages", "paperArea"]}}),
@@ -44,7 +49,7 @@ fn samples() -> Vec<Value> {
             "params": {}, "key": "name"}),
         json!({"kind": "captureTime", "mode": "shift", "time": "2026-06-20 14:00:00", "days": 0, "hours": 1, "minutes": 0, "zone": 0.0}),
         json!({"kind": "import", "opts": {"sources": [folder], "copy": true}}),
-        json!({"kind": "labelNames", "names": ["Red", "Yellow", "Green", "Blue", "Purple"], "save_as": ""}),
+        json!({"kind": "labelNames", "names": ["Main", "Travel 2026", "Garden", "Deserts", "Night Sky"], "save_as": ""}),
         json!({"kind": "renamePhoto", "id": 1, "name": "DSC_0001.NEF"}),
         json!({"kind": "rename", "template": "{date}-{text:Event}-{seq:3}", "start": 1}),
         json!({"kind": "renamePerson", "from": "Anna", "to": "Anna B", "merge": true}),
@@ -93,6 +98,11 @@ fn samples() -> Vec<Value> {
             "question": {"question": "unfinished", "source": format!("{folder}/Main.lrcat"), "imports": [
                 {"import": "00000000000000000000000000000001", "source": format!("{folder}/Main.lrcat"), "kind": "import", "state": "failed", "failure": "diskFull"},
                 {"import": "00000000000000000000000000000002", "source": format!("{folder}/Weddings.lrcat"), "kind": "startOver", "state": "interrupted"}]}}),
+        json!({"kind": "lightroomQuestion", "counting": false, "command": "library.importLightroom", "params": {},
+            "question": {"question": "labels", "source": format!("{folder}/Main.lrcat"), "names": labels, "moreNames": 12, "morePhotos": 40,
+                "useNames": true, "setName": "Main"},
+            "review": {"colors": ["red", "red", null, "green", "green", "blue", "blue", "purple", "purple"], "picks": [null, null, null, null, null],
+                "save_set": true, "set_name": "Main", "replace_set": false, "use_names": true, "generation": 0}}),
         json!({"kind": "lightroomQuestion", "counting": false, "command": "library.importLightroom", "params": {},
             "question": {"question": "discard", "import": "00000000000000000000000000000001", "source": format!("{folder}/Main.lrcat"),
                 "counts": {"photosToRemove": 680000, "photosToRemoveChangedSince": 12000, "photosToRemoveGone": 3, "photosToRemoveLinked": 4000,
@@ -173,7 +183,16 @@ pub(crate) fn no_window(name: &str, dense: bool) -> bool {
 }
 
 pub(crate) fn app(size: [f32; 2], font: UiFontSize, dense: bool) -> Headless {
-    let mut h = Headless::new(LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() }), size, 1.0);
+    app_on(None, size, font, dense)
+}
+
+/// [`app`] on a made-up computer, from the first frame.
+pub(crate) fn app_on(machine: Option<Box<crate::example_machine::Machine>>, size: [f32; 2], font: UiFontSize, dense: bool) -> Headless {
+    let mut session = lcc_engine::Session::with_demo();
+    // no actions or editor presets that another test saved in the settings folder
+    session.workflow = lcc_engine::cmd::actions::Workflow::in_dir(None);
+    let mut h = Headless::new(LccApp::new(session, Services { png: None, ..Default::default() }), size, 1.0);
+    h.app.example_machine = machine;
     h.app.ui.settings.ui_font_size = font;
     h.app.ui.settings.compact_layout = dense;
     h.settle(T);
@@ -181,7 +200,7 @@ pub(crate) fn app(size: [f32; 2], font: UiFontSize, dense: bool) -> Headless {
 }
 
 /// The windows of `windows.json` that aren't opened here, and why.
-const NOT_OPENED: [(&str, &str); 1] = [("Live View", "needs a connected camera; the user sizes it")];
+pub(crate) const NOT_OPENED: [(&str, &str); 1] = [("Live View", "needs a connected camera; the user sizes it")];
 
 thread_local! {
     /// Holds up the task that Upgrading and Opening your catalog are about, until it is dropped.

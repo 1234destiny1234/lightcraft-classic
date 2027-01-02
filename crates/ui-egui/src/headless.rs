@@ -350,6 +350,10 @@ impl Headless {
         // every unit test is its own process under nextest: generate each demo photo once per build
         #[cfg(test)]
         lcc_engine::scene_disk::use_build_dir();
+        // "the photo on screen is being made" is one flag for the whole process: another test's picture would pause this
+        // app's background readers, and `settle` would wait for them for as long as such tests keep coming
+        #[cfg(test)]
+        lcc_engine::sched::dont_wait_for_other_screens();
         let (tx, rx) = std::sync::mpsc::channel();
         let mut app = app.with_control(rx);
         app.headless_host = true;
@@ -487,33 +491,88 @@ impl Headless {
 
     /// [`Self::busy`] without the renderer's own jobs.
     fn busy_besides_renders(&self) -> bool {
-        crate::panels::left::fs_cached_running(&self.view.ctx) > 0
-            || self.app.caches.album_recount_running()
-            || self.app.merge.busy()
-            || self.app.scan.is_some()
-            || self.app.sync.is_some()
-            || self.app.sync_run.is_some()
-            || self.app.folder_poll.task.is_some()
-            || self.app.import.is_some()
-            || self.app.export.is_some()
-            || self.app.session.denoise_busy()
-            // (the reader of photos imported without a source colour: its row is gone once it has read them)
-            || self.app.session.source_colour_busy()
-            || self.app.session.segmenter.busy()
-            || self.app.session.segmenter.analyzing()
-            || self.app.session.genfill.running()
-            || update_checking(&self.app.session)
-            || !self.app.tasks.is_empty()
-            || !self.app.synthetic.is_empty()
-            || !self.events.is_empty()
-            // a swipe's glide moves the grid for a second after the finger lifts: a test that
-            // reads a widget's rect meanwhile would tap where it was, not where it is
-            || self.app.ui.modern.gesture_busy()
-            // (the Export screen's preview renders on its own thread)
-            || crate::export_preview::busy(&self.view.ctx)
-            || self.app.export_picture.busy
-            || self.app.export_picture.detail.busy
-            || marketplace_busy()
+        self.busy_with().is_some()
+    }
+
+    /// The first thing besides renders that is still going on, named for a settle that gives up.
+    fn busy_with(&self) -> Option<&'static str> {
+        if crate::panels::left::fs_cached_running(&self.view.ctx) > 0 {
+            return Some("folder listing");
+        }
+        if self.app.caches.album_recount_running() {
+            return Some("album recount");
+        }
+        if self.app.merge.busy() {
+            return Some("merge");
+        }
+        if self.app.scan.is_some() {
+            return Some("scan");
+        }
+        if crate::import_check::busy(&self.app) {
+            return Some("import check");
+        }
+        if self.app.sync.is_some() {
+            return Some("sync");
+        }
+        if self.app.sync_run.is_some() {
+            return Some("sync run");
+        }
+        if self.app.folder_poll.task.is_some() {
+            return Some("folder poll");
+        }
+        if self.app.import.is_some() {
+            return Some("import");
+        }
+        if self.app.export.is_some() {
+            return Some("export");
+        }
+        if self.app.session.denoise_busy() {
+            return Some("denoise");
+        }
+        // (the reader of photos imported without a source colour: its row is gone once it has read them)
+        if self.app.session.source_colour_busy() {
+            return Some("source colour reader");
+        }
+        if self.app.session.segmenter.busy() {
+            return Some("segmenter");
+        }
+        if self.app.session.segmenter.analyzing() {
+            return Some("segmenter analysis");
+        }
+        if self.app.session.genfill.running() {
+            return Some("generative fill");
+        }
+        if update_checking(&self.app.session) {
+            return Some("update check");
+        }
+        if !self.app.tasks.is_empty() {
+            return Some("tasks");
+        }
+        if !self.app.synthetic.is_empty() {
+            return Some("synthetic input");
+        }
+        if !self.events.is_empty() {
+            return Some("events");
+        }
+        // a swipe's glide moves the grid for a second after the finger lifts: a test that
+        // reads a widget's rect meanwhile would tap where it was, not where it is
+        if self.app.ui.modern.gesture_busy() {
+            return Some("gesture");
+        }
+        // (the Export screen's preview renders on its own thread)
+        if crate::export_preview::busy(&self.view.ctx) {
+            return Some("export preview");
+        }
+        if self.app.export_picture.busy {
+            return Some("export picture");
+        }
+        if self.app.export_picture.detail.busy {
+            return Some("export picture detail");
+        }
+        if marketplace_busy() {
+            return Some("marketplace");
+        }
+        None
     }
 
     /// Clicks widget `id` (as `ui.widgets` names it) as the user would: input the app doesn't mark
@@ -564,8 +623,12 @@ impl Headless {
     fn run_until_quiet(&mut self, timeout: Duration, busy: impl Fn(&Self) -> bool) -> bool {
         let t0 = Instant::now();
         let mut quiet = 0;
+        let (mut frames, mut longest) = (0u64, Duration::ZERO);
         loop {
+            let frame = Instant::now();
             self.step();
+            longest = longest.max(frame.elapsed());
+            frames = frames.saturating_add(1);
             if busy(self) {
                 quiet = 0;
                 std::thread::sleep(Duration::from_millis(1));
@@ -578,7 +641,17 @@ impl Headless {
             }
             if t0.elapsed() > timeout {
                 // (a test that then fails says why: what was still rendering)
-                log::warn!("settle timed out after {timeout:?}; pending renders: {:?}", self.app.renderer.pending_slots());
+                // (one long frame is a render stuck waiting; many short ones are work that never ends)
+                let why = format!(
+                    "settle timed out after {timeout:?}: {frames} frames, the longest {longest:?}; renders in flight {}, pending {:?}; also busy with {:?}",
+                    self.app.renderer.in_flight(),
+                    self.app.renderer.pending_slots(),
+                    self.busy_with()
+                );
+                log::warn!("{why}");
+                // (no logger in tests: a failing test shows what it printed)
+                #[cfg(test)]
+                eprintln!("{why}");
                 return false;
             }
         }
@@ -5292,26 +5365,8 @@ mod tests {
         let mut h = demo([1200.0, 900.0]);
         let t = Duration::from_secs(10);
         std::fs::create_dir_all(&dir).unwrap();
-        let img = lcc_raster::Rgba8::from_fn(8, 8, |x, y| [(x * 9) as u8, (y * 12) as u8, 80, 255]);
-        let png = lcc_engine::export::encode_image(
-            &img,
-            &lcc_engine::export::ExportOptions { format: lcc_engine::export::ExportFormat::Png, ..Default::default() },
-        )
-        .unwrap();
-        std::fs::write(dir.join("a.png"), &png).unwrap();
-        // a scan that can't finish until the test lets it: the probe waits on a flag
-        let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let g = gate.clone();
-        h.app.session.media.file_probe = Some(std::sync::Arc::new(move |_: &str| {
-            // bounded, so a test that fails before opening the gate doesn't leave the scan spinning
-            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            while !g.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < end {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Ok(lcc_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() })
-        }));
-        let r = h.request("engine.execute", json!({"command": "file.addFolder", "params": {"path": dir.to_string_lossy()}}), t);
-        assert_eq!(r["result"]["scanning"], true, "{r}");
+        // a scan that can't finish: listing reads no file, so no probe can hold a real one open
+        let stalled = crate::import::stall_scan(&mut h.app);
         let r = h.request("engine.execute", json!({"command": "file.addFromDevice", "params": {"path": dir.to_string_lossy()}}), t);
         assert_ne!(r["ok"], true, "a second scan is refused: {r}");
         assert!(!h.app.scan.as_ref().unwrap().copy, "the running scan keeps its options");
@@ -5325,7 +5380,7 @@ mod tests {
         assert_eq!(r["ok"], true, "{r}");
         h.step();
         assert!(h.app.scan.is_none(), "✕ closes the scan at once");
-        gate.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(stalled);
         h.settle(SETTLE);
         assert!(h.app.ui.dialog.is_none(), "a cancelled scan opens no review");
         let _ = std::fs::remove_dir_all(&dir);
@@ -6657,6 +6712,55 @@ mod tests {
         assert_eq!(h.app.session.cache_mb, 512);
     }
 
+    /// Settings ▸ Performance gains rows once the graphics cards are listed, which moves everything below them: wait for
+    /// that before aiming a click there.
+    fn wait_for_graphics_cards(h: &mut Headless) {
+        // (ask for the listing itself: the GPU switch is the whole process's, and another test may have it off)
+        assert!(h.step_until(SETTLE, |_| lcc_engine::gpu::adapters_or_list_later().is_some()), "the graphics cards are listed");
+        h.step();
+        h.step();
+    }
+
+    /// A row that appears above the size field (as the graphics cards' rows do once the cards are listed) must not end
+    /// the edit and save half a number.
+    #[test]
+    fn a_row_appearing_above_keeps_a_cache_size_being_typed() {
+        let mut h = demo([1300.0, 820.0]);
+        let t = Duration::from_secs(10);
+        // the export cards row, hidden while exports run on the CPU: it comes and goes on a computer with any cards
+        h.app.ui.settings.export_cards = lcc_engine::export::ExportCards::Editing;
+        h.app.ui.settings.export_cpu_only = true;
+        h.request("ui.key", json!({"key": ",", "cmd": true}), t);
+        h.request("ui.clickWidget", json!({"id": "button:settingsTab-performance"}), t);
+        wait_for_graphics_cards(&mut h);
+        crate::settings_screen::reveal(&mut h, "button:settingsCacheCustom");
+        h.request("ui.clickWidget", json!({"id": "button:settingsCacheCustom"}), t);
+        h.step();
+        crate::settings_screen::reveal(&mut h, "drag:settingsCacheCustom");
+        h.request("ui.clickWidget", json!({"id": "drag:settingsCacheCustom"}), t);
+        h.step();
+        let before = h.app.session.cache_mb;
+        h.request("ui.key", json!({"key": "a", "cmd": true}), t);
+        h.request("ui.text", json!({"text": "1"}), t);
+        h.step();
+        let top = |h: &Headless| h.app.widgets.iter().rev().find(|(w, _)| w == "drag:settingsCacheCustom").map(|(_, r)| r.top());
+        let was = top(&h);
+        h.app.ui.settings.export_cpu_only = false;
+        h.step();
+        h.step();
+        assert_ne!(top(&h), was, "the row appeared and moved the field");
+        assert_eq!(h.app.session.cache_mb, before, "still being typed");
+        h.request("ui.text", json!({"text": "6"}), t);
+        h.step();
+        h.request("ui.key", json!({"key": "enter"}), t);
+        h.step();
+        h.step();
+        assert_eq!(h.app.session.cache_mb, 16384, "the whole number is saved");
+        // the export choices are the whole process's: put them back for the other tests
+        h.app.ui.settings.export_cards = Default::default();
+        h.step();
+    }
+
     /// Settings (⌘,): tabs switch, app settings change the UI state, library settings go through
     /// the engine; the delete confirmation guards ⌫.
     #[test]
@@ -6697,6 +6801,7 @@ mod tests {
         assert_eq!(h.app.ui.settings.grid_badges, crate::state::GridBadges::Always);
         // Performance: the thumbnail cache size goes to the library preferences
         h.request("ui.clickWidget", json!({"id": "button:settingsTab-performance"}), t);
+        wait_for_graphics_cards(&mut h);
         crate::settings_screen::reveal(&mut h, "button:settingsCache-1");
         h.request("ui.clickWidget", json!({"id": "button:settingsCache-1"}), t);
         assert_eq!(h.app.session.cache_mb, 512);
@@ -6745,10 +6850,8 @@ mod tests {
         h.settle(SETTLE);
     }
 
-    /// F: full-screen preview (arrows step, I cycles the info overlay, Esc exits); ⌘I cycles the
-    /// overlay in Detail; ⇧⌘F asks the host for window full screen. I to Off clears the photo of
-    /// all text (the shot-info strip and its pixel size go with the overlay, from photo to photo),
-    /// and G leaves the preview for the grid.
+    /// F: full-screen preview (arrows step, Esc exits, G leaves it for the grid) with no text over the photo, whatever
+    /// the info overlay is set to; ⌘I cycles the overlay in Detail; F11 asks the host for window full screen.
     #[test]
     fn full_screen_preview_covers_the_screen_and_f11_toggles_full_screen() {
         // issue #2: F must take the window full screen (over the taskbar) and give it back after
@@ -6776,7 +6879,7 @@ mod tests {
         h.request("ui.key", json!({"key": "F11"}), t);
         h.settle(SETTLE);
         assert!(!h.app.window_is_fullscreen, "F11 leaves full screen");
-        // in the preview: arrows step, I cycles the info overlay, Esc exits; ⌘I cycles the overlay in Detail
+        // in the preview: arrows step, I does nothing (its panel would open unseen), Esc exits; ⌘I cycles the overlay in Detail
         use crate::state::InfoOverlay;
         h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[0]]}}), t);
         h.request("ui.key", json!({"key": "f"}), t);
@@ -6785,39 +6888,20 @@ mod tests {
         assert_eq!(h.app.session.active().map(|p| p.0), Some(vis[1]));
         let right = h.app.ui.right;
         h.request("ui.key", json!({"key": "i"}), t);
-        assert_eq!(h.app.ui.info_overlay, InfoOverlay::Basic);
+        assert_eq!(h.app.ui.info_overlay, InfoOverlay::Off);
         assert_eq!(h.app.ui.right, right, "I doesn't open the Info panel in full screen");
+        // the overlay on: still no text, from photo to photo
+        h.app.ui.info_overlay = InfoOverlay::Basic;
         let img = h.snapshot(SETTLE);
-        // no chrome: the frame's corners are black
         for (x, y) in [(2usize, 2usize), (997, 2), (2, 697), (997, 697)] {
             let c = img.pixels[y * 1000 + x];
             assert!(c.r() < 8 && c.g() < 8 && c.b() < 8, "({x},{y}) = {c:?}");
         }
-        assert!(h.app.widgets.iter().any(|(w, _)| w == "canvas:infoOverlay"));
-        // the shot-info strip follows the overlay: with it on, the strip and its pixel size show
-        let strip = |h: &Headless| h.app.widgets.iter().any(|(w, _)| w == "loupe:shotInfo");
-        let pixel_size = |h: &Headless| h.painted_text().iter().any(|s| s.contains('×'));
-        h.settle(SETTLE);
-        assert!(strip(&h), "the shot-info strip is up with the overlay on");
-        assert!(pixel_size(&h), "the strip ends in the pixel size: {:?}", h.painted_text());
-        // I to Off clears the photo of all text — the strip and the pixel size with it
-        h.request("ui.key", json!({"key": "i"}), t);
-        h.request("ui.key", json!({"key": "i"}), t);
-        assert_eq!(h.app.ui.info_overlay, InfoOverlay::Off);
-        h.settle(SETTLE);
-        assert!(!strip(&h), "I to Off hides the shot-info strip too");
-        assert!(!pixel_size(&h), "the pixel size is gone with the rest");
-        // and it stays hidden from photo to photo
+        assert_eq!(h.painted_text(), Vec::<String>::new());
         h.request("ui.key", json!({"key": "right"}), t);
         assert_eq!(h.app.session.active().map(|p| p.0), Some(vis[2]));
         h.settle(SETTLE);
-        assert!(!strip(&h), "the next photo is clear of text without pressing I again");
-        assert!(!pixel_size(&h));
-        // cycling the overlay back brings the strip back
-        h.request("ui.key", json!({"key": "i"}), t);
-        assert_eq!(h.app.ui.info_overlay, InfoOverlay::Basic);
-        h.settle(SETTLE);
-        assert!(strip(&h), "the strip returns with the overlay");
+        assert_eq!(h.painted_text(), Vec::<String>::new(), "the next photo is clear too");
         h.request("ui.key", json!({"key": "escape"}), t);
         assert!(!h.app.ui.fullscreen);
         assert_eq!(h.app.ui.view, crate::state::ViewMode::PhotoGrid, "Esc leaves full screen only, back to where it was entered");
@@ -6827,11 +6911,8 @@ mod tests {
         h.request("ui.key", json!({"key": "i", "cmd": true}), t);
         assert_eq!(h.app.ui.info_overlay, InfoOverlay::Off);
         h.settle(SETTLE);
-        // the overlay state carries into the next preview: entered with it Off, no strip shows
         h.request("ui.key", json!({"key": "f"}), t);
         assert!(h.app.ui.fullscreen);
-        h.settle(SETTLE);
-        assert!(!strip(&h), "the preview opened with the overlay Off has no strip");
         // G leaves the preview for the grid
         h.request("ui.key", json!({"key": "g"}), t);
         assert!(!h.app.ui.fullscreen, "G leaves the full-screen preview");

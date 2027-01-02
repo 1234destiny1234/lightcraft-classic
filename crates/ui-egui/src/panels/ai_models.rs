@@ -52,8 +52,8 @@ pub fn sam3_folder_command(app: &mut LccApp, p: &serde_json::Value) -> Result<se
 
 fn sam3_folder(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     super::settings::heading_help(ui, t, "SAM 3 model folder", "sam3");
-    let current = if app.example_machine {
-        crate::example_machine::SAM3_DIR.to_string()
+    let current = if let Some(m) = &app.example_machine {
+        m.sam3_dir.clone()
     } else {
         app.session.segmenter.dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default()
     };
@@ -127,7 +127,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, error: &mut Option<String>) {
             .color(t.text_label),
         );
         if let Some(credit) = &m.credit {
-            ui.label(egui::RichText::new(credit).color(t.text_dim));
+            ui.label(egui::RichText::new(crate::i18n::tr(credit)).color(t.text_dim));
         }
         let r = ui.link(crate::i18n::tr("Read the licence")).on_hover_text(&m.license_url);
         crate::widgets::register(ui.ctx(), format!("link:aiModelLicense-{}", m.id), r.rect);
