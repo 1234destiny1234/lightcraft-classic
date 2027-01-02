@@ -273,6 +273,15 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
                 Err(e) => Err(e),
             },
         },
+        // (with writing into image files on Save, a person's save previews its JPEGs in the image-files window, #2810)
+        "photo.saveMetadataToFile"
+            if p.get("show").and_then(Value::as_bool) == Some(true)
+                && !p.get("confirmed").and_then(Value::as_bool).unwrap_or(false)
+                && app.session.embedded.write_on_save
+                && app.session.host.has_files().is_ok() =>
+        {
+            return Some(save_to_image_files(app, id, p));
+        }
         "photo.readMetadataFromFile" | "photo.saveMetadataToFile" if !p.get("confirmed").and_then(Value::as_bool).unwrap_or(false) => {
             return xmp_conflict(app, id, p);
         }
@@ -299,6 +308,43 @@ fn refine_question(app: &mut LccApp) -> Option<Result<Value, String>> {
     }
     app.catalog_ui.dialog = Some(CatalogDialog::Refine { picks, unflagged });
     Some(Ok(json!({"confirm": "dialog", "picks": picks, "unflagged": unflagged})))
+}
+
+/// A person's Save Metadata to File with "write into image files on Save" on (#2810): the JPEG originals go
+/// through the Metadata in Image Files window (its preview, its overwrite choice), the rest are saved to their
+/// XMP sidecars now — unless one of those is in conflict with its sidecar, which keeps the usual question and
+/// defers the JPEGs to the next save.
+fn save_to_image_files(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
+    let ids = app.session.targets(p).map_err(|e| e.to_string())?;
+    let (mut jpeg, mut rest): (Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new());
+    for photo_id in ids {
+        match app.session.catalog.photo(photo_id) {
+            Some(photo) if photo.embedded_unsupported().is_none() => jpeg.push(photo_id.0),
+            _ => rest.push(photo_id.0),
+        }
+    }
+    if jpeg.is_empty() {
+        if let Some(r) = xmp_conflict(app, id, p) {
+            return r;
+        }
+        return app.session.execute(id, p).map_err(|e| e.to_string());
+    }
+    if !rest.is_empty() {
+        let st = app.session.execute("photo.xmpStatus", &json!({"ids": rest})).map_err(|e| e.to_string())?;
+        let affected = st
+            .field("photos")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|x| x["status"].as_str().is_some_and(|s| matches!(s, "changedOnDisk" | "conflict")))
+            .count();
+        if affected > 0 {
+            app.catalog_ui.dialog = Some(CatalogDialog::XmpConflict { command: id.into(), ids: rest, affected });
+            return Ok(json!({"confirm": "dialog", "affected": affected}));
+        }
+        app.session.execute(id, &json!({"ids": rest, "confirmed": true})).map_err(|e| e.to_string())?;
+    }
+    crate::embedded_ui::start(app, "photo.writeMetadataToImageFiles", &json!({"ids": jpeg, "show": true}))
 }
 
 fn xmp_conflict(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {

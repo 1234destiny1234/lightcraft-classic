@@ -215,6 +215,21 @@ fn quality_scanned(app: &LccApp, ctx: &egui::Context) -> bool {
     yes
 }
 
+/// Whether any photo's image file has been checked, read or written (#2810): what the filter bar asks each
+/// time, cached for the catalog state like the quality and cull scans.
+fn embedded_stamped(app: &LccApp, ctx: &egui::Context) -> bool {
+    let revision = app.session.catalog.revision;
+    let id = egui::Id::new("filter-embedded-stamped");
+    if let Some((r, yes)) = ctx.data(|d| d.get_temp::<(u64, bool)>(id))
+        && r == revision
+    {
+        return yes;
+    }
+    let yes = app.session.catalog.photos().any(|p| p.embedded.is_some());
+    ctx.data_mut(|d| d.insert_temp(id, (revision, yes)));
+    yes
+}
+
 fn cull_scanned(app: &LccApp, ctx: &egui::Context) -> bool {
     let revision = app.session.catalog.revision;
     let id = egui::Id::new("filter-cull-scanned");
@@ -536,6 +551,26 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
         let cur_r = reason_options.iter().find(|(_, v)| v.as_str() == want_r).map_or("Cull issue: any", |(l, _)| *l);
         picker(app, ui, "cullReason", cur_r, want_r.is_some(), |_| {
             reason_options.iter().map(|(l, v)| (l.to_string(), json!({"cullReason": v.clone()}), want_r == v.as_str())).collect()
+        });
+    }
+    // issue #2810: how a photo stands against the metadata inside its image file, once any of them was checked
+    if app.session.host.has_files().is_ok() && (f.embedded.is_some() || embedded_stamped(app, ui.ctx())) {
+        let options = [
+            ("Any photo", Value::Null),
+            ("Metadata changed in the catalog: not yet saved to the file", json!("pending")),
+            ("Catalog newer", json!("catalogNewer")),
+            ("File newer", json!("fileNewer")),
+            ("Conflict", json!("conflict")),
+        ];
+        let want = f.embedded.as_deref();
+        let current = match want {
+            // (the pending item's own words are long for the field that shows the choice)
+            Some("pending") => "Waiting to be written",
+            Some(k) => options.iter().find(|(_, v)| v.as_str() == Some(k)).map_or("Metadata status", |(l, _)| *l),
+            None => "Metadata status",
+        };
+        picker(app, ui, "embedded", current, want.is_some(), |_| {
+            options.iter().map(|(l, v)| (l.to_string(), json!({"embedded": v.clone()}), want == v.as_str())).collect()
         });
     }
     let ui: &mut egui::Ui = if two_rows { &mut row2 } else { &mut row1 };

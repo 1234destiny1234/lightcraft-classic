@@ -3244,3 +3244,89 @@ fn edits_of_unchecked_photos_wait_where_no_quit_could_write() {
     s.execute("library.import", &json!({"paths": [late.to_string_lossy()], "keywords": ["Harbour"]})).unwrap();
     assert_eq!(s.embedded_pending(), (1, 1));
 }
+
+/// Issue #2810: with writing into image files on Save, Save Metadata to File puts a JPEG original's changed
+/// metadata into the file itself — no XMP sidecar beside it — and reports the file it wrote. Another format
+/// keeps its sidecar. With the preference off, Save writes the sidecar as it always did.
+#[test]
+fn save_to_file_writes_jpegs_into_the_file_when_asked() {
+    use crate::embedded_sync::Host;
+    let src = temp_dir("emb-save-to-file");
+    jpeg(&src.join("photo.jpg"), Some(&packet(2, "Before")), None);
+    write_png(&src.join("pic.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = |name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
+    let (jpg, png) = (id("photo.jpg"), id("pic.png"));
+    s.execute("photo.checkEmbeddedMetadata", &json!({"ids": [jpg.0]})).unwrap();
+    assert_eq!(status(&mut s, jpg), ("inSync".to_string(), false));
+    edit(&mut s, jpg, |m| m.title = "After".into());
+    assert_eq!(status(&mut s, jpg), ("catalogNewer".to_string(), true));
+
+    // (off, as it was: a sidecar, and nothing in the file)
+    let r = s.execute("photo.saveMetadataToFile", &json!({"ids": [jpg.0]})).unwrap();
+    assert_eq!(r["written"].as_array().map(Vec::len), Some(1), "{r}");
+    assert!(r.get("writtenToImageFiles").is_none(), "{r}");
+    assert!(src.join("photo.xmp").is_file());
+    assert_eq!(stated(&src.join("photo.jpg")).title.as_deref(), Some("Before"));
+    std::fs::remove_file(src.join("photo.xmp")).unwrap();
+
+    // (on: the JPEG is written in place, the PNG still gets its sidecar)
+    let prefs = s.execute("library.embeddedMetadataPreferences", &json!({"writeOnSave": true})).unwrap();
+    assert_eq!(prefs["writeOnSave"], true, "{prefs}");
+    let r = s.execute("photo.saveMetadataToFile", &json!({"ids": [jpg.0, png.0]})).unwrap();
+    assert_eq!(r["writtenToImageFiles"].as_array().map(Vec::len), Some(1), "{r}");
+    assert!(r["writtenToImageFiles"][0].as_str().is_some_and(|path| path.ends_with("photo.jpg")), "{r}");
+    assert_eq!(r["written"].as_array().map(Vec::len), Some(1), "the PNG's sidecar: {r}");
+    assert!(r["written"][0].as_str().is_some_and(|path| path.ends_with("pic.xmp")), "{r}");
+    assert_eq!(r["failed"], json!([]), "{r}");
+    assert!(!src.join("photo.xmp").exists(), "no sidecar for the JPEG");
+    assert_eq!(stated(&src.join("photo.jpg")).title.as_deref(), Some("After"));
+    assert_eq!(status(&mut s, jpg), ("inSync".to_string(), false));
+
+    // (where no image file can be written, the preference cannot be turned on)
+    s.execute("library.embeddedMetadataPreferences", &json!({"writeOnSave": false})).unwrap();
+    s.host = Host::Web;
+    assert!(s.execute("library.embeddedMetadataPreferences", &json!({"writeOnSave": true})).is_err());
+    s.host = Host::Desktop;
+    assert!(!s.embedded.write_on_save, "a refused call changes nothing");
+}
+
+/// Issue #2810: the Library filter's metadata state is a filter like any other: it follows edits and writes
+/// live, is judged over the categories enabled when it is set, and an unknown state is refused.
+#[test]
+fn the_library_filter_shows_what_waits_to_be_written() {
+    let (_src, mut s, a, b) = pair("filter-pending");
+    s.execute("photo.checkEmbeddedMetadata", &json!({"scope": "all"})).unwrap();
+    edit(&mut s, a, |m| m.title = "A2".into());
+    let visible = |s: &mut Session| {
+        let mut ids: Vec<u64> = s.visible().iter().map(|id| id.0).collect();
+        ids.sort_unstable();
+        ids
+    };
+    let (mut lo, mut hi) = (a.0, b.0);
+    if lo > hi {
+        std::mem::swap(&mut lo, &mut hi);
+    }
+    s.execute("library.filter", &json!({"embedded": "pending"})).unwrap();
+    assert_eq!(s.filter.embedded_mask, s.embedded.mask(), "the categories enabled when the filter was set");
+    assert_eq!(visible(&mut s), [a.0]);
+    // an edit brings its photo into the view; writing what waits takes them out of it again
+    edit(&mut s, b, |m| m.title = "B2".into());
+    assert_eq!(visible(&mut s), [lo, hi]);
+    let r = flush(&mut s, json!({"confirm": true}));
+    assert_eq!(r["written"].as_u64(), Some(2), "{r}");
+    assert!(visible(&mut s).is_empty(), "written, the filter shows nothing");
+    // turning a category off takes its own changes back out of the pending view, the filter following along
+    s.execute("library.embeddedMetadataPreferences", &json!({"gps": true})).unwrap();
+    edit(&mut s, a, |m| m.gps = Some((48.85, 2.35)));
+    assert_eq!(visible(&mut s), [a.0]);
+    s.execute("library.embeddedMetadataPreferences", &json!({"gps": false})).unwrap();
+    assert!(visible(&mut s).is_empty(), "GPS is not one of the compared categories");
+    // cleared, everything is shown again; an unknown state is refused and changes nothing
+    s.execute("library.filter", &json!({"embedded": Value::Null})).unwrap();
+    assert_eq!(visible(&mut s), [lo, hi]);
+    assert!(s.execute("library.filter", &json!({"embedded": "bogus"})).is_err());
+    assert_eq!(s.filter.embedded, None);
+    assert_eq!(visible(&mut s), [lo, hi]);
+}

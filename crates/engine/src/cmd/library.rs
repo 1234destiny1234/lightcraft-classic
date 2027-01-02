@@ -1501,7 +1501,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Filter",
             [],
             None,
-            "partial Filter: {text?, semantic?, rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, label?, kind?, copy?: true (virtual copies only) | false (master photos only) | null, merged?: hdr|panorama|hdrPanorama|focusStack|any, immich?: linked|notLinked|probable, vignettingReference?: reference|none (Vignetting Calibration references in use; a withdrawn one counts as none), quality?: accepted|pending|rejected|unscanned (the Image Quality Scanner's verdict; unscanned: no scan has scored the photo), qualityMin?: 0..100 (the score's floor), qualityMax?: 0..100 (its ceiling; a photo no scan scored matches neither), edited?, date?, captureMonthDay?: MM-DD, captureBeforeYear?: year (Memories filter), libraryFolder?: a path from library.folders, keyword?, person?, camera?, lens?, keywords?/people?/cameras?/lenses?: [any of these values], keywordOp?/personOp?/lensOp?: any|all (how each list combines: any = OR, all = AND), labels?: [any of these labels], labelsNone?: true (photos with no colour label), faces?: count|min+|range}",
+            "partial Filter: {text?, semantic?, rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, label?, kind?, copy?: true (virtual copies only) | false (master photos only) | null, merged?: hdr|panorama|hdrPanorama|focusStack|any, immich?: linked|notLinked|probable, vignettingReference?: reference|none (Vignetting Calibration references in use; a withdrawn one counts as none), quality?: accepted|pending|rejected|unscanned (the Image Quality Scanner's verdict; unscanned: no scan has scored the photo), qualityMin?: 0..100 (the score's floor), qualityMax?: 0..100 (its ceiling; a photo no scan scored matches neither), edited?, date?, captureMonthDay?: MM-DD, captureBeforeYear?: year (Memories filter), libraryFolder?: a path from library.folders, keyword?, person?, camera?, lens?, keywords?/people?/cameras?/lenses?: [any of these values], keywordOp?/personOp?/lensOp?: any|all (how each list combines: any = OR, all = AND), labels?: [any of these labels], labelsNone?: true (photos with no colour label), faces?: count|min+|range, embedded?: pending|catalogNewer|fileNewer|conflict|unknown|mismatch|problem|inSync|unsupported|missing|unreadable (how a photo stands against the metadata inside its image file, over the categories enabled for it; embeddedMask?: those categories as bits, set from them when the call does not name it)}",
             always,
             |s, p| {
                 let mut v = serde_json::to_value(&s.filter).unwrap_or_default();
@@ -1566,6 +1566,17 @@ pub fn specs() -> Vec<CommandSpec> {
                     )
                 }) {
                     return Err(bad("library.filter", format!("unknown `cullReason` {r:?}")));
+                }
+                // the image-file state's categories: the ones enabled now, unless the call names its own mask (#2810)
+                if let Some(e) = f.embedded.as_deref().filter(|e| !matches!(*e, "pending" | "catalogNewer" | "fileNewer" | "conflict" | "unknown" | "mismatch" | "problem" | "inSync" | "unsupported" | "missing" | "unreadable")) {
+                    return Err(bad("library.filter", format!("`embedded` is pending, catalogNewer, fileNewer, conflict, unknown, mismatch, problem, inSync, unsupported, missing or unreadable, not {e:?}")));
+                }
+                if p.get("embedded").is_some_and(|e| e.is_null()) && p.get("embeddedMask").is_none() {
+                    // (no state chosen: its categories go too, so a cleared filter is the default again)
+                    f.embedded_mask = 0;
+                }
+                if p.get("embedded").is_some_and(|e| !e.is_null()) && p.get("embeddedMask").is_none() {
+                    f.embedded_mask = s.embedded.mask();
                 }
                 let sets_semantic = p.get("semantic").is_some();
                 let sets_only = p.get("only").is_some();

@@ -183,11 +183,12 @@ fn filter(s: &mut Session, p: &Value) -> Result<Value> {
 /// `library.embeddedMetadataPreferences`: reads the preferences, after setting the ones the call names.
 fn prefs(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.embeddedMetadataPreferences";
-    only_keys(p, C, &["writeOnClose", "rating", "label", "pick", "title", "caption", "keywords", "people", "creator", "copyright", "gps"])?;
+    only_keys(p, C, &["writeOnClose", "writeOnSave", "rating", "label", "pick", "title", "caption", "keywords", "people", "creator", "copyright", "gps"])?;
     let before = s.embedded;
     let mut next = before;
     for (key, on) in [
         ("writeOnClose", &mut next.write_on_close),
+        ("writeOnSave", &mut next.write_on_save),
         ("rating", &mut next.rating),
         ("label", &mut next.label),
         ("pick", &mut next.pick),
@@ -206,9 +207,16 @@ fn prefs(s: &mut Session, p: &Value) -> Result<Value> {
     if next.write_on_close && !before.write_on_close {
         s.host.writes_when_quitting().map_err(|why| bad(C, why))?;
     }
+    if next.write_on_save && !before.write_on_save {
+        s.host.has_files().map_err(|why| bad(C, why))?;
+    }
     s.embedded = next;
     if p.as_object().is_some_and(|o| !o.is_empty()) {
         save_prefs_or_restore(s, |s| &mut s.embedded, before)?;
+    }
+    // (a filter by image-file state is judged over the categories now enabled, not the ones from when it was set)
+    if s.filter.embedded.is_some() {
+        s.filter.embedded_mask = s.embedded.mask();
     }
     Ok(serde_json::to_value(s.embedded).unwrap_or_default())
 }
@@ -283,7 +291,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Image File Metadata Preferences",
             [],
             None,
-            "{writeOnClose?, rating?, label?, pick?, title?, caption?, keywords?, people?, creator?, copyright?, gps?: bool} → the preferences; which categories are compared with and written into image files, and whether pending changes are written when quitting (`writeOnClose` can't be turned on on the web or on Android, where no quit could write them; Android keeps track of the photos never checked without it)",
+            "{writeOnClose?, writeOnSave?, rating?, label?, pick?, title?, caption?, keywords?, people?, creator?, copyright?, gps?: bool} → the preferences; which categories are compared with and written into image files, whether pending changes are written when quitting (`writeOnClose` can't be turned on on the web or on Android, where no quit could write them; Android keeps track of the photos never checked without it), and whether Save Metadata to File writes JPEG originals into their image files instead of an XMP sidecar (`writeOnSave`, off by default; other photos still get a sidecar, and no image-file writing exists on the web)",
             always,
             prefs
         ),

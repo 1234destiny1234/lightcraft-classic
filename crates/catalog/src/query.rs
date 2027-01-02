@@ -22,6 +22,10 @@ pub enum MatchOp {
     All,
 }
 
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
+}
+
 /// What the grid shows. Empty/None fields don't filter.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -114,6 +118,16 @@ pub struct Filter {
     /// `softSubject`, `softEyes`, `closedEyes`, `eyesUncertain`, `misfire`, `underexposed`, `overexposed`, `exposure`, `document`, or `burstDuplicate` (#1996).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cull_reason: Option<String>,
+    /// How a photo stands against the metadata inside its image file (#2810): `pending` (a catalog change is not
+    /// in the file yet), `catalogNewer`, `fileNewer`, `conflict`, `unknown`, `mismatch`, `problem`, `inSync`,
+    /// `unsupported`, `missing` or `unreadable`, as [`crate::EmbeddedState`] is computed over
+    /// [`Self::embedded_mask`]: a stamp alone, no file read. The engine sets the mask from the categories the
+    /// person enabled for image-file metadata when the filter is chosen, so a saved filter keeps its meaning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedded: Option<String>,
+    /// The category bits [`Self::embedded`] is judged over (see [`crate::embedded_state::EMBEDDED_CATEGORIES`]).
+    #[serde(default, skip_serializing_if = "crate::query::is_zero_u16")]
+    pub embedded_mask: u16,
     /// Disk folder; `subfolders` includes descendants.
     pub folder: Option<String>,
     pub subfolders: bool,
@@ -1274,6 +1288,13 @@ impl Filter {
         if let Some(r) = &self.cull_reason {
             v.push(format!("cull reason {r}"));
         }
+        if let Some(e) = &self.embedded {
+            v.push(match e.as_str() {
+                "pending" => "metadata changed in catalog, not yet in image file".to_string(),
+                "problem" => "image file metadata could not be read or written".to_string(),
+                other => format!("image file metadata {other}"),
+            });
+        }
         if !self.text.trim().is_empty() {
             v.push(format!("“{}”", self.text.trim()));
         }
@@ -1483,6 +1504,23 @@ impl Filter {
             && !p.cull_report.as_deref().is_some_and(|r| r.reasons.matches_key(want))
         {
             return false;
+        }
+        if let Some(want) = &self.embedded {
+            let mask = self.embedded_mask;
+            let ok = match want.as_str() {
+                "pending" => cat.embedded_pending(p, mask),
+                // (a stamp a photo that takes no part carries says nothing of its own file)
+                "problem" => p.embedded_unsupported().is_none() && p.embedded.as_ref().is_some_and(|stamp| stamp.problem.is_some()),
+                "mismatch" => match cat.embedded_state(p, mask) {
+                    crate::EmbeddedState::CatalogNewer | crate::EmbeddedState::FileNewer | crate::EmbeddedState::Conflict => true,
+                    crate::EmbeddedState::Unknown => p.embedded.as_ref().is_some_and(|stamp| !stamp.file.is_empty()),
+                    _ => false,
+                },
+                other => cat.embedded_state(p, mask).key() == other,
+            };
+            if !ok {
+                return false;
+            }
         }
         if let Some(want) = &self.merged {
             match merged_kind(&p.file_name) {

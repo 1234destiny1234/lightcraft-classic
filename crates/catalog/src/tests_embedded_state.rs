@@ -8,8 +8,8 @@ use crate::embedded_state::{
 };
 use crate::journal::{SNAPSHOT, decode_record, encode_record};
 use crate::{
-    Catalog, ColorLabel, EmbeddedCategoryState, EmbeddedPrints, EmbeddedProblem, EmbeddedSnapshot, EmbeddedStamp, EmbeddedState, Flag, Journal,
-    MemStore, Op, Photo, PhotoId, Rewritten, Source,
+    Catalog, ColorLabel, EmbeddedCategoryState, EmbeddedPrints, EmbeddedProblem, EmbeddedSnapshot, EmbeddedStamp, EmbeddedState, Filter, Flag, Journal,
+    MemStore, Op, Photo, PhotoId, Rewritten, Sort, Source,
 };
 
 fn add_photo(cat: &mut Catalog, name: &str) -> PhotoId {
@@ -224,6 +224,37 @@ fn pending_is_derived_and_leaves_when_undone_or_refused() {
     assert_ne!(embedded_fold(&now, EMBEDDED_ALL), embedded_fold(&snap.prints(), EMBEDDED_ALL));
     assert_ne!(embedded_fold(&now, EMBEDDED_ALL), embedded_fold(&now, 1));
     assert!(embedded_fold(&now, 0) != 0 && embedded_fold(&[0; 10], u16::MAX) != 0);
+}
+
+#[test]
+fn the_filter_shows_photos_by_their_image_file_state() {
+    // issue #2810: the Library filter for metadata changed in the catalog but not yet saved to the image file
+    let mut cat = Catalog::new();
+    let a = add_photo(&mut cat, "a.jpg");
+    let b = add_photo(&mut cat, "b.jpg");
+    for id in [a, b] {
+        let (snap, _) = side(&cat, id);
+        cat.apply(Op::SetEmbeddedStamp { id, stamp: Some(EmbeddedStamp::observed(None, &snap, &snap)) }).unwrap();
+    }
+    cat.apply(Op::SetRating { id: a, rating: 4 }).unwrap();
+    let shown = |embedded: &str, mask: u16| {
+        let f = Filter { embedded: Some(embedded.into()), embedded_mask: mask, ..Default::default() };
+        cat.query(&f, &Sort::default()).iter().map(|id| id.0).collect::<Vec<_>>()
+    };
+    assert_eq!(shown("pending", EMBEDDED_ALL), [a.0]);
+    assert_eq!(shown("catalogNewer", EMBEDDED_ALL), [a.0]);
+    assert_eq!(shown("inSync", EMBEDDED_ALL), [b.0]);
+    assert!(shown("pending", EMBEDDED_ALL & !(1u16 << RATING)).is_empty(), "a category that is off does not wait");
+    assert!(shown("pending", 0).is_empty(), "no categories chosen, nothing waits");
+    assert!(shown("fileNewer", EMBEDDED_ALL).is_empty());
+    // the state travels with a saved filter, and reads back from an older one without the fields
+    let saved: Filter = serde_json::from_value(serde_json::to_value(Filter { embedded: Some("pending".into()), embedded_mask: 7, ..Default::default() }).unwrap()).unwrap();
+    assert_eq!((saved.embedded.as_deref(), saved.embedded_mask), (Some("pending"), 7));
+    let old: Filter = serde_json::from_str("{}").unwrap();
+    assert_eq!((old.embedded, old.embedded_mask), (None, 0));
+    assert_eq!(old.describe(), "all photos");
+    let pending = Filter { embedded: Some("pending".into()), embedded_mask: EMBEDDED_ALL, ..Default::default() };
+    assert!(pending.describe().contains("not yet in image file"), "{}", pending.describe());
 }
 
 #[test]
