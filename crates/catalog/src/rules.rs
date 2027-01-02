@@ -3095,13 +3095,13 @@ mod tests {
         let no = rs(json!({"rules": [{"field": "missingFile", "op": "is", "value": false}]}));
         assert!(yes.check(&cat).is_empty() && no.check(&cat).is_empty(), "a valid rule");
         assert_eq!(field_group("missingFile"), Some("File"));
-        let ids = |r: &RuleSet| {
-            let mut v: Vec<u64> = cat.photos().filter(|p| r.matches(p, &cat)).map(|p| p.id.0).collect();
+        let ids = |c: &Catalog, r: &RuleSet| {
+            let mut v: Vec<u64> = c.photos().filter(|p| r.matches(p, c)).map(|p| p.id.0).collect();
             v.sort_unstable();
             v
         };
         assert!(
-            ids(&yes).is_empty() && ids(&no) == vec![1, 2, 3, 4],
+            ids(&cat, &yes).is_empty() && ids(&cat, &no) == vec![1, 2, 3, 4],
             "nothing listed: all present, the Local and demo ones included (never missing)"
         );
         // the smart album of missing photos, counted before the list arrives
@@ -3118,13 +3118,13 @@ mod tests {
         cat.set_missing_files([gone.id, local.id, demo.id].into_iter().collect());
         assert!(!tally.update(&cat), "a new list is not followed photo by photo: counted again");
         tally = AlbumTally::of(&cat);
-        assert_eq!(ids(&yes), vec![1]);
-        assert_eq!(ids(&no), vec![2, 3, 4], "is no is the opposite, the Local and demo photos included");
+        assert_eq!(ids(&cat, &yes), vec![1]);
+        assert_eq!(ids(&cat, &no), vec![2, 3, 4], "is no is the opposite, the Local and demo photos included");
         assert_eq!(tally.counts().get(&AlbumId(5)), Some(&1), "the smart collection counts the missing photo");
         assert_eq!(yes.describe(), "missing file is yes");
         // the file comes back: the list empties and the album is empty again
         cat.set_missing_files(Default::default());
-        assert!(ids(&yes).is_empty());
+        assert!(ids(&cat, &yes).is_empty());
     }
 
     /// Yes/no fields read "Yes" / "No", and a value means the same to matching and to every

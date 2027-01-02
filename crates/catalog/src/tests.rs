@@ -1515,7 +1515,7 @@ fn missing_filter_and_tokens_follow_the_listed_gone_files() {
         id
     };
     let gone = file(&mut c, "gone.jpg", false, false);
-    let here = file(&mut c, "here.jpg", false, false);
+    let _here = file(&mut c, "here.jpg", false, false);
     let local = file(&mut c, "local.jpg", true, false);
     let demo = photo(&mut c, "demo.jpg", "2026-01-01T00:00:00");
     let _trashed = file(&mut c, "trashed.jpg", false, true);
